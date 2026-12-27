@@ -1,6 +1,8 @@
 #define NOMINMAX
 #include <windows.h>
+#include "accessibility.h"
 #include <windowsx.h>
+#include <commctrl.h>
 #include <dwmapi.h>
 #include <d2d1.h>
 #include <dwrite.h>
@@ -8,15 +10,19 @@
 #include <wrl/client.h>
 
 #include <cmath>
+#include <chrono>
 #include <string>
 #include <vector>
-#include <set>
 #include <unordered_map>
 #include <memory>
+#include <optional>
 #include <algorithm>
 
 #include "theme.h"
-#include "fs_ops.h"
+#include "icons.h"
+#include "prompt.h"
+#include "directory.h"
+#include "thumbnails.h"
 
 using Microsoft::WRL::ComPtr;
 using namespace fd;
@@ -24,31 +30,118 @@ using namespace fd;
 namespace {
 
 constexpr int ID_INLINE_EDIT = 5001;
+constexpr UINT_PTR THUMB_TIMER = 700;
+constexpr UINT_PTR TRIM_TIMER = 701;
+constexpr UINT_PTR MOTION_TIMER = 702;
+constexpr UINT_PTR FILTER_TIMER = 710; // one per pane
+constexpr float ToolbarHeight = 56.0f;
+constexpr float FilterInset = 34.0f;
+constexpr float TileHeight = 144.0f;
+constexpr float CompactTileHeight = 116.0f;
+
+// IDs are dense within one immutable directory. Even a large selection
+// uses one bit per file, and the ordinary single-file path stays constant time.
+class FileSelection {
+    std::vector<bool> bits_;
+    size_t count_ = 0;
+    EntryId single_ = 0;
+public:
+    bool empty() const { return !count_; }
+    size_t size() const { return count_; }
+    EntryId Single() const { return single_; } // valid only when size() == 1
+    bool Contains(EntryId id) const { return id < bits_.size() && bits_[id]; }
+    void Clear() {
+        if (count_ == 1) bits_[single_] = false;
+        else if (count_) std::fill(bits_.begin(), bits_.end(), false);
+        count_ = 0;
+    }
+    void Set(EntryId id, bool value) {
+        if (Contains(id) == value) return;
+        if (id >= bits_.size()) bits_.resize((size_t)id + 1);
+        bits_[id] = value;
+        if (value) ++count_; else --count_;
+        if (count_ == 1)
+            single_ = value ? id : (EntryId)(std::find(bits_.begin(), bits_.end(), true) - bits_.begin());
+    }
+    void All(const DirectoryView& view) {
+        Clear();
+        if (view.empty()) return;
+        bits_.resize(view.source->size());
+        if (view.visible == view.order) std::fill(bits_.begin(), bits_.end(), true);
+        else for (auto id : *view.visible) bits_[id] = true;
+        count_ = view.size();
+        single_ = view.Id(0);
+    }
+};
 
 struct TabState {
     std::wstring path;
     std::vector<std::wstring> back, forward;
     std::wstring query;
-    int sortCol = 0;
-    bool sortDesc = false;
+    SortSpec sort;
     float scrollY = 0;
-    std::vector<Entry> source;
-    std::vector<Entry> view;
+    DirectoryView view;
+    bool loading = false;
     std::wstring errorMsg;
-    std::set<int> selected;
+    FileSelection selected;
     int anchorIdx = -1;
     int focusIdx = -1;
+
+    std::wstring PathFor(const Entry& e) const { return JoinPath(path, e.name); }
+    bool IsSelected(int row) const { return (size_t)row < view.size() && selected.Contains(view.Id(row)); }
+    void ClearSelection() {
+        selected.Clear();
+        anchorIdx = focusIdx = -1;
+    }
+    void Select(int row, bool ctrl = false, bool shift = false) {
+        if ((size_t)row >= view.size()) return;
+        if (shift && anchorIdx >= 0) {
+            selected.Clear();
+            for (int i = std::min(anchorIdx, row); i <= std::max(anchorIdx, row); ++i)
+                selected.Set(view.Id(i), true);
+        } else {
+            if (!ctrl) selected.Clear();
+            const auto id = view.Id(row);
+            selected.Set(id, !ctrl || !selected.Contains(id));
+            anchorIdx = row;
+        }
+        focusIdx = row;
+    }
+    void ReplaceView(DirectoryView next) {
+        if (view.source != next.source || view.query != next.query) {
+            ClearSelection();
+            scrollY = 0;
+        } else if (view.visible != next.visible) {
+            auto remap = [&](int row) {
+                return (size_t)row < view.size() ? next.FindRow(view.Id(row)) : -1;
+            };
+            focusIdx = remap(focusIdx);
+            anchorIdx = remap(anchorIdx);
+        }
+        view = std::move(next);
+    }
+    void Release() {
+        view = {};
+        loading = false;
+        selected = {};
+        anchorIdx = focusIdx = -1;
+        scrollY = 0;
+        errorMsg.clear();
+    }
 };
 
 struct PaneState {
     std::vector<TabState> tabs;
     int currentTab = 0;
+    uint64_t revision = 0;
     bool tiles = false;
     RectF bounds{};
     RectF listRect{};
     RectF scrollTrack{};
     RectF scrollThumb{};
     float contentHeight = 0;
+    float renderedRowHeight = 0;
+    int renderedColumns = 1;
     RectF pathBoxRect{};
     RectF filterBoxRect{};
 
@@ -60,11 +153,11 @@ enum class HitKind {
     None,
     WinMin, WinMax, WinClose,
     LayoutBtn, FontDec, FontInc, ThemeDot, DarkToggle,
-    SideLink, SideDrive, SidePin,
+    SidebarToggle, SideLink, SideDrive, SidePin,
     CmdNew, CmdCut, CmdCopy, CmdPaste, CmdRename, CmdDelete, CmdExplore, CmdPreview,
-    PaneTab, PaneTabClose, PaneNewTab, PaneViewList, PaneViewTile,
+    PaneTab, PaneTabClose, PaneTabsMenu, PaneNewTab, PaneViewList, PaneViewTile,
     PaneBack, PaneFwd, PaneUp, PaneRefresh,
-    PaneCrumb, PaneCrumbBlank, PaneFilterBox,
+    PaneCrumb, PaneCrumbBlank, PaneFilterBox, PaneFilterClear,
     PaneSortCol, PaneItem, PaneScrollbar,
     SplitterV, SplitterH,
     PreviewClose, PreviewZoomOut, PreviewZoomReset, PreviewZoomIn, PreviewImage
@@ -76,128 +169,15 @@ struct HitZone {
     int a = 0;
     int b = 0;
     std::wstring str;
+    uint64_t revision = 0;
+    int accessId = 0;
+
+    bool SameTarget(const HitZone& other) const {
+        if (kind != other.kind || a != other.a || b != other.b || str != other.str) return false;
+        return (kind != HitKind::PaneItem && kind != HitKind::PaneTab && kind != HitKind::PaneTabClose)
+            || revision == other.revision;
+    }
 };
-
-// Lightweight modal prompt dialog for New Folder / Rename
-struct PromptData {
-    std::wstring title;
-    std::wstring text;
-    bool dark = false;
-    bool ok = false;
-    HWND hEdit = nullptr;
-    HFONT hFont = nullptr;
-    HBRUSH hBg = nullptr;
-    HBRUSH hEditBg = nullptr;
-    COLORREF fg = 0, bg = 0, editBg = 0;
-};
-
-LRESULT CALLBACK PromptWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    auto* d = (PromptData*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
-    switch (msg) {
-    case WM_CREATE: {
-        auto* cs = (CREATESTRUCTW*)lp;
-        d = (PromptData*)cs->lpCreateParams;
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)d);
-        BOOL darkMode = d->dark ? TRUE : FALSE;
-        DwmSetWindowAttribute(hwnd, 20, &darkMode, sizeof(darkMode));
-        int round = 2;
-        DwmSetWindowAttribute(hwnd, 33, &round, sizeof(round));
-
-        UINT dpi = GetDpiForWindow(hwnd);
-        auto S = [&](int v) { return MulDiv(v, (int)dpi, 96); };
-        d->hFont = CreateFontW(-S(14), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                               OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei UI");
-        d->hEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", d->text.c_str(),
-                                   WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
-                                   S(18), S(18), S(344), S(30), hwnd, (HMENU)101, nullptr, nullptr);
-        HWND hCancel = CreateWindowW(L"BUTTON", L"取消", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                                     S(200), S(64), S(76), S(30), hwnd, (HMENU)IDCANCEL, nullptr, nullptr);
-        HWND hOk = CreateWindowW(L"BUTTON", L"确定", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
-                                 S(286), S(64), S(76), S(30), hwnd, (HMENU)IDOK, nullptr, nullptr);
-        SendMessageW(d->hEdit, WM_SETFONT, (WPARAM)d->hFont, TRUE);
-        SendMessageW(hCancel, WM_SETFONT, (WPARAM)d->hFont, TRUE);
-        SendMessageW(hOk, WM_SETFONT, (WPARAM)d->hFont, TRUE);
-        SetFocus(d->hEdit);
-        auto dot = d->text.find_last_of(L'.');
-        int selEnd = (dot != std::wstring::npos && dot > 0) ? (int)dot : (int)d->text.size();
-        SendMessageW(d->hEdit, EM_SETSEL, 0, selEnd);
-        return 0;
-    }
-    case WM_CTLCOLORDLG:
-    case WM_CTLCOLORSTATIC:
-        if (d) { SetTextColor((HDC)wp, d->fg); SetBkColor((HDC)wp, d->bg); return (LRESULT)d->hBg; }
-        break;
-    case WM_CTLCOLOREDIT:
-        if (d) { SetTextColor((HDC)wp, d->fg); SetBkColor((HDC)wp, d->editBg); return (LRESULT)d->hEditBg; }
-        break;
-    case WM_COMMAND:
-        if (LOWORD(wp) == IDOK && d) {
-            int len = GetWindowTextLengthW(d->hEdit);
-            d->text.resize(len);
-            GetWindowTextW(d->hEdit, d->text.data(), len + 1);
-            d->ok = true;
-            DestroyWindow(hwnd);
-            return 0;
-        }
-        if (LOWORD(wp) == IDCANCEL) { DestroyWindow(hwnd); return 0; }
-        break;
-    case WM_CLOSE:
-        DestroyWindow(hwnd);
-        return 0;
-    case WM_DESTROY:
-        if (d && d->hFont) { DeleteObject(d->hFont); d->hFont = nullptr; }
-        PostQuitMessage(0);
-        return 0;
-    }
-    return DefWindowProcW(hwnd, msg, wp, lp);
-}
-
-bool ShowPromptDialog(HWND owner, const std::wstring& title, std::wstring& value, const Palette& pal, bool dark) {
-    static bool reg = false;
-    if (!reg) {
-        WNDCLASSW wc{};
-        wc.lpfnWndProc = PromptWndProc;
-        wc.hInstance = GetModuleHandleW(nullptr);
-        wc.lpszClassName = L"FlowDeskPrompt";
-        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-        RegisterClassW(&wc);
-        reg = true;
-    }
-    PromptData d;
-    d.title = title;
-    d.text = value;
-    d.dark = dark;
-    d.fg = ToColorRef(pal.ink);
-    d.bg = ToColorRef(pal.card);
-    d.editBg = ToColorRef(pal.surface);
-    d.hBg = CreateSolidBrush(d.bg);
-    d.hEditBg = CreateSolidBrush(d.editBg);
-
-    UINT dpi = GetDpiForWindow(owner);
-    int w = MulDiv(396, (int)dpi, 96);
-    int h = MulDiv(146, (int)dpi, 96);
-    RECT rc{};
-    GetWindowRect(owner, &rc);
-    int x = rc.left + ((rc.right - rc.left) - w) / 2;
-    int y = rc.top + ((rc.bottom - rc.top) - h) / 2;
-
-    EnableWindow(owner, FALSE);
-    HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME, L"FlowDeskPrompt", title.c_str(),
-                               WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
-                               x, y, w, h, owner, nullptr, GetModuleHandleW(nullptr), &d);
-    MSG msg{};
-    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-        if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) { SendMessageW(dlg, WM_COMMAND, IDCANCEL, 0); continue; }
-        if (msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN) { SendMessageW(dlg, WM_COMMAND, IDOK, 0); continue; }
-        if (!IsDialogMessageW(dlg, &msg)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
-    }
-    EnableWindow(owner, TRUE);
-    SetForegroundWindow(owner);
-    DeleteObject(d.hBg);
-    DeleteObject(d.hEditBg);
-    if (d.ok) { value = d.text; return true; }
-    return false;
-}
 
 class App {
 public:
@@ -208,15 +188,26 @@ public:
     // Settings / UI state
     bool dark = false;
     int themeIdx = 0;
-    int textSize = 14;
+    int textSize = 15;
     int layoutCount = 2; // 1, 2, 4
     bool showPreview = false;
     float splitV = 0.5f, splitH = 0.5f;
     int activePane = 0;
     PaneState panes[4];
-    std::vector<std::pair<std::wstring, std::pair<std::wstring, std::wstring>>> quickLinks; // icon, label, path
+    struct QuickLink { Icon icon; std::wstring name, path; };
+    std::vector<QuickLink> quickLinks;
+    std::optional<bool> sidebarOverride;
     std::vector<std::wstring> pins;
     std::vector<DriveItem> drives;
+    RectF sideRect{};
+    float sideOffset = 0, sideLimit = 0;
+    // Content coordinates for keyboard navigation, including off-screen links.
+    struct SideGroup { float top = 0, height = 0; int count = 0; };
+    SideGroup sideGroups[3]{};
+    bool Pinned() const {
+        const auto& path = panes[activePane].tab().path;
+        return std::any_of(pins.begin(), pins.end(), [&](const auto& item) { return EqualsICase(item, path); });
+    }
 
     // Preview state
     std::wstring previewPath;
@@ -229,19 +220,30 @@ public:
     float previewTextScroll = 0;
     DecodedImage previewPixels;
     ComPtr<ID2D1Bitmap> previewBitmap;
+    ComPtr<IDWriteTextLayout> previewLayout;
+    float previewTextHeight = 0;
     float previewZoom = 1.0f;
     RectF previewStageRect{};
 
     // Interaction state
     std::vector<HitZone> hits;
     int hoverIdx = -1;
+    HWND tooltip = nullptr;
+    std::wstring tipText;
+    std::optional<HitZone> keyFocus;
+    bool keyboardMode = false;
+    ComPtr<Accessible> automation;
+    std::vector<HitZone> previousHits;
+    int nextAccessId = 0;
     bool draggingScroll = false;
     int dragScrollPane = -1;
     float dragScrollOffset = 0;
     bool draggingSplitV = false, draggingSplitH = false;
     RectF areaRect{};
-    DWORD lastClickTick = 0;
-    int lastClickPane = -1, lastClickItem = -1;
+    std::wstring lastClickedPath;
+    bool minimized = false;
+    bool motionPending = false;
+    std::chrono::steady_clock::time_point nextMotionPaint{};
 
     // Inline Edit state (address or filter)
     HWND hEdit = nullptr;
@@ -249,7 +251,9 @@ public:
     HFONT hEditFont = nullptr;
     HBRUSH hEditBrush = nullptr;
     int editPane = -1;
+    int editAccessId = 0;
     bool editIsFilter = false;
+    std::wstring originalFilter;
 
     // Direct2D / DirectWrite / WIC
     ComPtr<ID2D1Factory> d2dFactory;
@@ -257,40 +261,46 @@ public:
     ComPtr<IWICImagingFactory> wicFactory;
     ComPtr<ID2D1HwndRenderTarget> rt;
     ComPtr<ID2D1SolidColorBrush> brush;
-    ComPtr<IDWriteTextFormat> fmtBody, fmtBodyBold, fmtSmall, fmtSmallBold, fmtMicro, fmtMono, fmtIcon, fmtIconSm, fmtIconLg;
-    std::unordered_map<std::wstring, ComPtr<ID2D1Bitmap>> thumbBitmaps;
+    ComPtr<IDWriteTextFormat> fmtBody, fmtBodyBold, fmtSmall, fmtSmallBold, fmtMicro, fmtMono, fmtTitle;
+    ComPtr<IDWriteRenderingParams> textParams;
+    ComPtr<ID2D1LinearGradientBrush> sidebarBrush;
+    Icons icons;
+    ThumbCache<ComPtr<ID2D1Bitmap>> thumbBitmaps{ThumbEngine::BitmapBudget, 4096};
+    std::vector<ThumbRequest> missing;
+    int thumbEdge = 224;
+    ComPtr<ID2D1BitmapBrush> imageBrush;
+    DirectoryEngine directories;
     ThumbEngine thumbs;
 
     Palette pal{};
+    bool comInitialized = false;
 
-    bool Init(HINSTANCE hInst, const std::wstring& shotDir) {
-        CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-        D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, d2dFactory.GetAddressOf());
-        DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(dwFactory.GetAddressOf()));
-        CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wicFactory));
+    bool Init(HINSTANCE hInst, const std::wstring& shotDir, bool interactive = true) {
+        comInitialized = SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED));
+        if (!comInitialized ||
+            FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, d2dFactory.GetAddressOf())) ||
+            FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+                reinterpret_cast<IUnknown**>(dwFactory.GetAddressOf()))) ||
+            FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                    IID_PPV_ARGS(&wicFactory)))) return false;
 
         pal = MakePalette(dark, themeIdx);
 
-        auto addQuick = [&](const wchar_t* ic, const wchar_t* name, REFKNOWNFOLDERID id) {
+        dwFactory->CreateCustomRenderingParams(1.8f, 0.25f, 0.f, DWRITE_PIXEL_GEOMETRY_FLAT,
+            DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC, &textParams);
+        auto addQuick = [&](Icon icon, const wchar_t* name, REFKNOWNFOLDERID id) {
             auto p = GetKnownFolder(id);
-            if (!p.empty()) quickLinks.push_back({ ic, { name, p } });
+            if (!p.empty()) quickLinks.push_back({icon, name, std::move(p)});
         };
-        addQuick(L"\uE80F", L"个人目录", FOLDERID_Profile);
-        addQuick(L"\uE7F4", L"桌面", FOLDERID_Desktop);
-        addQuick(L"\uE896", L"下载", FOLDERID_Downloads);
-        addQuick(L"\uE8A5", L"文档", FOLDERID_Documents);
-        addQuick(L"\uEB9F", L"图片", FOLDERID_Pictures);
-        addQuick(L"\uE714", L"视频", FOLDERID_Videos);
-        drives = GetDrives();
-
-        std::wstring startDir = GetKnownFolder(FOLDERID_Profile);
-        if (startDir.empty()) startDir = L"C:\\";
-        std::wstring dlDir = GetKnownFolder(FOLDERID_Downloads);
-        if (dlDir.empty()) dlDir = L"C:\\";
-        for (int i = 0; i < 4; ++i) {
-            TabState t;
-            t.path = (i == 0) ? startDir : (i == 1 ? dlDir : L"C:\\");
-            panes[i].tabs.push_back(std::move(t));
+        addQuick(Icon::Home, L"个人目录", FOLDERID_Profile);
+        addQuick(Icon::Desktop, L"桌面", FOLDERID_Desktop);
+        addQuick(Icon::Download, L"下载", FOLDERID_Downloads);
+        addQuick(Icon::Document, L"文档", FOLDERID_Documents);
+        addQuick(Icon::Picture, L"图片", FOLDERID_Pictures);
+        addQuick(Icon::Video, L"视频", FOLDERID_Videos);
+        for (auto& pane : panes) {
+            pane.tabs.emplace_back();
+            pane.tab().path = L"C:\\";
         }
 
         WNDCLASSEXW wc{ sizeof(wc) };
@@ -302,17 +312,29 @@ public:
         wc.style = CS_DBLCLKS;
         RegisterClassExW(&wc);
 
-        int initW = 1280, initH = 800;
-        int sx = GetSystemMetrics(SM_CXSCREEN), sy = GetSystemMetrics(SM_CYSCREEN);
+        dpi = (float)GetDpiForSystem();
+        RECT area{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &area, 0);
+        int sx = area.right - area.left, sy = area.bottom - area.top;
+        int initW = std::min(sx, MulDiv(1280, (int)dpi, 96));
+        int initH = std::min(sy, MulDiv(800, (int)dpi, 96));
         hwnd = CreateWindowExW(0, wc.lpszClassName, L"FlowDesk", WS_OVERLAPPEDWINDOW,
-                               (sx - initW) / 2, (sy - initH) / 2, initW, initH,
+                               area.left + (sx - initW) / 2, area.top + (sy - initH) / 2, initW, initH,
                                nullptr, nullptr, hInst, this);
         if (!hwnd) return false;
 
         dpi = (float)GetDpiForWindow(hwnd);
+        RECT client{};
+        GetClientRect(hwnd, &client);
+        widthDip = client.right * 96.f / dpi;
+        heightDip = client.bottom * 96.f / dpi;
+        AddClipboardFormatListener(hwnd);
         RebuildTextFormats();
+        InitTooltips();
         ApplyNativeChrome();
         thumbs.Start(hwnd);
+        directories.Start(hwnd);
+        directories.RefreshDrives();
 
         for (int i = 0; i < layoutCount; ++i) ReloadPane(i);
 
@@ -321,18 +343,23 @@ public:
             return false;
         }
 
-        ShowWindow(hwnd, SW_SHOW);
-        UpdateWindow(hwnd);
+        if (interactive) {
+            ShowWindow(hwnd, SW_SHOW);
+            UpdateWindow(hwnd);
+        }
         return true;
     }
 
     void Shutdown() {
+        directories.Stop();
         thumbs.Stop();
-        CloseInlineEdit(false);
+        if (hEdit && IsWindow(hEdit)) CloseInlineEdit(false);
+        if (IsWindow(hwnd)) DestroyWindow(hwnd);
         if (hEditBrush) { DeleteObject(hEditBrush); hEditBrush = nullptr; }
         if (hEditFont) { DeleteObject(hEditFont); hEditFont = nullptr; }
         DiscardDeviceResources();
-        CoUninitialize();
+        wicFactory.Reset();
+        if (std::exchange(comInitialized, false)) CoUninitialize();
     }
 
     void ApplyNativeChrome() {
@@ -345,10 +372,12 @@ public:
     }
 
     void DiscardDeviceResources() {
-        rt.Reset();
-        brush.Reset();
-        thumbBitmaps.clear();
+        thumbBitmaps.Clear();
+        imageBrush.Reset();
+        sidebarBrush.Reset();
         previewBitmap.Reset();
+        brush.Reset();
+        rt.Reset();
     }
 
     bool EnsureRenderTarget() {
@@ -358,11 +387,17 @@ public:
         D2D1_SIZE_U sz = D2D1::SizeU(std::max(1L, rc.right - rc.left), std::max(1L, rc.bottom - rc.top));
         if (FAILED(d2dFactory->CreateHwndRenderTarget(
                 D2D1::RenderTargetProperties(),
-                D2D1::HwndRenderTargetProperties(hwnd, sz, D2D1_PRESENT_OPTIONS_NONE),
+                // Don't block the input thread on vertical blank. Motion and
+                // thumbnail invalidations are batched before entering Paint().
+                D2D1::HwndRenderTargetProperties(hwnd, sz, D2D1_PRESENT_OPTIONS_IMMEDIATELY),
                 &rt))) return false;
         rt->SetDpi(dpi, dpi);
-        rt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
-        rt->CreateSolidColorBrush(pal.ink, &brush);
+        rt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+        rt->SetTextRenderingParams(textParams.Get());
+        if (FAILED(rt->CreateSolidColorBrush(pal.ink, &brush))) {
+            rt.Reset();
+            return false;
+        }
         return true;
     }
 
@@ -382,15 +417,15 @@ public:
             return f;
         };
         float base = (float)textSize;
-        fmtBody      = makeFmt(L"Microsoft YaHei UI", base, DWRITE_FONT_WEIGHT_NORMAL);
-        fmtBodyBold  = makeFmt(L"Microsoft YaHei UI", base, DWRITE_FONT_WEIGHT_SEMI_BOLD);
-        fmtSmall     = makeFmt(L"Microsoft YaHei UI", base - 1.5f, DWRITE_FONT_WEIGHT_NORMAL);
-        fmtSmallBold = makeFmt(L"Microsoft YaHei UI", base - 1.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
-        fmtMicro     = makeFmt(L"Microsoft YaHei UI", std::max(10.5f, base - 3.0f), DWRITE_FONT_WEIGHT_NORMAL);
-        fmtIcon      = makeFmt(L"Segoe MDL2 Assets", 13.5f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER);
-        fmtIconSm    = makeFmt(L"Segoe MDL2 Assets", 10.5f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER);
-        fmtIconLg    = makeFmt(L"Segoe MDL2 Assets", 28.0f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER);
+        fmtBody      = makeFmt(L"Segoe UI", base, DWRITE_FONT_WEIGHT_NORMAL);
+        fmtBodyBold  = makeFmt(L"Segoe UI", base, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+        fmtSmall     = makeFmt(L"Segoe UI", base - 1, DWRITE_FONT_WEIGHT_NORMAL);
+        fmtSmallBold = makeFmt(L"Segoe UI", base - 1, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+        fmtMicro     = makeFmt(L"Segoe UI", std::max(12.f, base - 2), DWRITE_FONT_WEIGHT_NORMAL);
+        fmtTitle     = makeFmt(L"Segoe UI", base + 2, DWRITE_FONT_WEIGHT_SEMI_BOLD);
 
+        previewLayout.Reset();
+        fmtMono.Reset();
         dwFactory->CreateTextFormat(L"Consolas", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
                                     DWRITE_FONT_STRETCH_NORMAL, base - 1.5f, L"zh-CN", &fmtMono);
         if (fmtMono) {
@@ -408,44 +443,95 @@ public:
         return m.widthIncludingTrailingWhitespace;
     }
 
-    // Reload & directory helpers
+    // A slot belongs to a pane, not to a tab. Switching tabs first invalidates
+    // the slot and releases its old, potentially large, snapshot.
+    void ReleasePane(int idx) {
+        KillTimer(hwnd, FILTER_TIMER + idx);
+        directories.Cancel(idx);
+        panes[idx].tab().Release();
+        ++panes[idx].revision;
+    }
+
     void ReloadPane(int idx) {
-        if (idx < 0 || idx >= 4) return;
-        auto& t = panes[idx].tab();
-        std::wstring err;
-        ReadDirectory(t.path, t.source, err);
-        t.errorMsg = err;
-        ApplyPaneFilterSort(idx, true);
+        if (idx < 0 || idx >= layoutCount) return;
+        ReleasePane(idx);
+        auto& tab = panes[idx].tab();
+        tab.loading = true;
+        directories.Request(idx, tab.path, {}, tab.query, tab.sort);
         if (idx == activePane) UpdatePreview();
         Invalidate();
     }
 
-    void ApplyPaneFilterSort(int idx, bool clearSel) {
-        auto& t = panes[idx].tab();
-        FilterAndSort(t.source, t.query, t.sortCol, t.sortDesc, t.view);
-        if (clearSel) {
-            t.selected.clear();
-            t.anchorIdx = -1;
-            t.focusIdx = -1;
-            t.scrollY = 0;
+    void ApplyPaneFilterSort(int idx) {
+        KillTimer(hwnd, FILTER_TIMER + idx);
+        if (idx >= layoutCount) return;
+        auto& tab = panes[idx].tab();
+        if (!tab.view.source) return; // An ongoing scan will pick up the latest query.
+        tab.loading = true;
+        directories.Request(idx, tab.path, tab.view, tab.query, tab.sort);
+    }
+
+    void FilterChanged(int idx, const std::wstring& value, bool immediate) {
+        auto& tab = panes[idx].tab();
+        if (tab.query != value) {
+            tab.query = value;
+            tab.ClearSelection();
+            if (idx == activePane) UpdatePreview();
+            Invalidate();
+            if (tab.view.source && !immediate && SetTimer(hwnd, FILTER_TIMER + idx, 120, nullptr)) return;
         }
-        ClampScroll(idx);
+        if (tab.view.source && (tab.view.query != tab.query || tab.loading))
+            ApplyPaneFilterSort(idx);
+    }
+
+    void DirectoryReady(int idx) {
+        if (idx < 0 || idx > DirectoryEngine::Drives) return;
+        auto result = directories.Take(idx);
+        if (!result) return;
+        if (idx == DirectoryEngine::Drives) {
+            drives = std::move(result->drives);
+            Invalidate();
+            return;
+        }
+        if (idx >= layoutCount) return;
+        auto& pane = panes[idx];
+        auto& tab = pane.tab();
+        tab.loading = false;
+        tab.errorMsg = std::move(result->error);
+        if (result->view.source && (result->view.query != tab.query || result->view.sort != tab.sort)) {
+            // Filter input changed during enumeration. Reuse that enumeration,
+            // without exposing rows from an out-of-date query.
+            if (!tab.view.source) {
+                tab.view.source = std::move(result->view.source);
+                tab.view.order = std::move(result->view.order);
+                tab.view.sort = result->view.sort;
+            }
+            ApplyPaneFilterSort(idx);
+            return;
+        }
+        tab.ReplaceView(std::move(result->view));
+        ++pane.revision;
+        if (idx == activePane) UpdatePreview();
+        RevealFocus(idx);
+        Invalidate();
     }
 
     void NavigatePane(int idx, std::wstring path, bool recordHistory = true) {
         path = TrimTrailingSlash(path);
         if (path.empty()) return;
-        DWORD attr = GetFileAttributesW(path.c_str());
-        if (attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
-            MessageBoxW(hwnd, (L"路径不存在或无法访问：\n" + path).c_str(), L"FlowDesk", MB_OK | MB_ICONWARNING);
-            return;
-        }
         auto& t = panes[idx].tab();
-        if (recordHistory && !EqualsICase(t.path, path)) {
+        if (PathIsRelativeW(path.c_str())) path = JoinPath(t.path, path);
+        auto len = GetFullPathNameW(path.c_str(), 0, nullptr, nullptr);
+        if (!len) return;
+        std::wstring full(len, L'\0');
+        auto copied = GetFullPathNameW(path.c_str(), len, full.data(), nullptr);
+        if (!copied || copied >= len) return;
+        full.resize(copied);
+        if (recordHistory && !EqualsICase(t.path, full)) {
             t.back.push_back(t.path);
             t.forward.clear();
         }
-        t.path = path;
+        t.path = std::move(full);
         t.query.clear();
         ReloadPane(idx);
     }
@@ -455,10 +541,9 @@ public:
         auto& src = forward ? t.forward : t.back;
         auto& dst = forward ? t.back : t.forward;
         if (src.empty()) return;
-        std::wstring target = src.back();
-        src.pop_back();
         dst.push_back(t.path);
-        t.path = target;
+        t.path = std::move(src.back());
+        src.pop_back();
         t.query.clear();
         ReloadPane(idx);
     }
@@ -468,35 +553,58 @@ public:
         if (!p.empty()) NavigatePane(idx, p);
     }
 
-    void NewTab(int idx, const std::wstring& path) {
-        TabState t;
-        t.path = path;
-        panes[idx].tabs.push_back(std::move(t));
-        panes[idx].currentTab = (int)panes[idx].tabs.size() - 1;
-        ReloadPane(idx);
+    void SwitchTab(int idx, int target) {
+        auto& p = panes[idx];
+        if (target < 0 || target >= (int)p.tabs.size()) return;
+        if (p.currentTab != target) {
+            ReleasePane(idx);
+            p.currentTab = target;
+            ReloadPane(idx);
+        } else {
+            UpdatePreview();
+            Invalidate();
+        }
+    }
+
+    void NewTab(int idx, std::wstring path) {
+        auto& p = panes[idx];
+        p.tabs.emplace_back();
+        p.tabs.back().path = std::move(path);
+        SwitchTab(idx, (int)p.tabs.size() - 1);
     }
 
     void CloseTab(int idx, int tabIdx) {
         auto& p = panes[idx];
-        if (p.tabs.size() <= 1) return;
+        if (p.tabs.size() <= 1 || (size_t)tabIdx >= p.tabs.size()) return;
+        const bool current = p.currentTab == tabIdx;
+        if (current) ReleasePane(idx);
         p.tabs.erase(p.tabs.begin() + tabIdx);
-        if (p.currentTab >= (int)p.tabs.size()) p.currentTab = (int)p.tabs.size() - 1;
-        ReloadPane(idx);
+        if (p.currentTab > tabIdx || p.currentTab >= (int)p.tabs.size()) --p.currentTab;
+        ++p.revision;
+        if (current) ReloadPane(idx);
+        else { UpdatePreview(); Invalidate(); }
     }
 
     void SetLayout(int n) {
+        const int before = layoutCount;
         layoutCount = (n == 1) ? 1 : (n == 4 ? 4 : 2);
         if (activePane >= layoutCount) activePane = 0;
-        for (int i = 0; i < layoutCount; ++i) {
-            if (panes[i].tab().source.empty() && panes[i].tab().errorMsg.empty()) ReloadPane(i);
-        }
+        for (int i = layoutCount; i < before; ++i) ReleasePane(i);
+        for (int i = before; i < layoutCount; ++i) ReloadPane(i);
         UpdatePreview();
+        Invalidate();
+    }
+
+    void ToggleSidebar() {
+        sidebarOverride = !sidebarOverride.value_or(!sideRect.empty());
+        ShowTip(-1);
         Invalidate();
     }
 
     void SetTheme(bool isDark, int theme) {
         dark = isDark;
-        themeIdx = std::clamp(theme, 0, 2);
+        themeIdx = std::clamp(theme, 0, ThemeCount - 1);
+        sidebarBrush.Reset();
         pal = MakePalette(dark, themeIdx);
         ApplyNativeChrome();
         if (hEditBrush) { DeleteObject(hEditBrush); hEditBrush = nullptr; }
@@ -509,65 +617,49 @@ public:
         Invalidate();
     }
 
-    std::vector<std::wstring> SelectedPaths(int idx) {
-        std::vector<std::wstring> res;
-        auto& t = panes[idx].tab();
-        for (int i : t.selected) if (i >= 0 && i < (int)t.view.size()) res.push_back(t.view[i].path);
-        return res;
+    std::vector<std::wstring> SelectedPaths(int idx) const {
+        const auto& tab = panes[idx].tab();
+        std::vector<std::wstring> paths;
+        if (tab.selected.empty()) return paths;
+        paths.reserve(tab.selected.size());
+        if (const auto* e = PrimarySelection(idx)) paths.push_back(tab.PathFor(*e));
+        else for (size_t row = 0; row < tab.view.size(); ++row)
+            if (tab.IsSelected((int)row)) paths.push_back(tab.PathFor(tab.view[row]));
+        return paths;
     }
 
-    const Entry* PrimarySelection(int idx) {
-        auto& t = panes[idx].tab();
-        if (t.selected.size() != 1) return nullptr;
-        int i = *t.selected.begin();
-        if (i < 0 || i >= (int)t.view.size()) return nullptr;
-        return &t.view[i];
+    const Entry* PrimarySelection(int idx) const {
+        const auto& t = panes[idx].tab();
+        if (t.selected.size() != 1 || !t.view.source) return nullptr;
+        const auto id = t.selected.Single();
+        return id < t.view.source->size() ? &(*t.view.source)[id] : nullptr;
     }
 
     void UpdatePreview() {
-        if (!showPreview) {
-            previewPath.clear();
-            hasPreviewEntry = false;
-            previewBitmap.Reset();
-            return;
-        }
-        const Entry* e = PrimarySelection(activePane);
-        if (!e) {
-            previewPath.clear();
-            hasPreviewEntry = false;
-            previewBitmap.Reset();
-            previewText.clear();
-            Invalidate();
-            return;
-        }
-        if (EqualsICase(previewPath, e->path)) return;
-        previewPath = e->path;
-        previewEntry = *e;
-        hasPreviewEntry = true;
+        const auto* e = showPreview && !minimized ? PrimarySelection(activePane) : nullptr;
+        auto path = e ? panes[activePane].tab().PathFor(*e) : std::wstring{};
+        if (e && hasPreviewEntry && previewPath == path && previewEntry.modKey == e->modKey &&
+            previewEntry.bytes == e->bytes && previewEntry.folder == e->folder) return;
+        previewPath = std::move(path);
+        hasPreviewEntry = e != nullptr;
+        previewEntry = e ? *e : Entry{};
         previewBitmap.Reset();
         previewPixels = {};
         previewText.clear();
+        previewLayout.Reset();
+        previewTextHeight = 0;
         previewTextScroll = 0;
         previewZoom = 1.0f;
-        previewLoading = false;
         previewFailed = false;
-
-        if (e->folder) {
-            Invalidate();
-            return;
-        }
-        if (IsImageExt(e->ext) || IsVideoExt(e->ext)) {
-            previewLoading = true;
-            uint64_t seq = ++previewSeq;
-            thumbs.RequestPreview(e->path, IsVideoExt(e->ext), seq);
-        } else if (IsTextExt(e->ext)) {
-            previewText = ReadTextPreview(e->path);
-        }
+        previewLoading = e && !e->folder && (IsImageExt(e->ext) || IsVideoExt(e->ext) || IsTextExt(e->ext));
+        if (previewLoading) thumbs.SetPreview(++previewSeq, previewPath, previewEntry.ext);
+        else thumbs.SetPreview(++previewSeq);
         Invalidate();
     }
 
     void RefreshVisiblePanes() {
-        drives = GetDrives();
+        directories.RefreshDrives();
+        thumbs.RetryFailures();
         for (int i = 0; i < layoutCount; ++i) ReloadPane(i);
     }
 
@@ -575,14 +667,24 @@ public:
     void ActionOpen(int idx) {
         const Entry* e = PrimarySelection(idx);
         if (!e) return;
-        if (e->folder) NavigatePane(idx, e->path);
-        else OpenWithShell(hwnd, e->path);
+        auto path = panes[idx].tab().PathFor(*e);
+        if (e->folder) NavigatePane(idx, std::move(path));
+        else OpenWithShell(hwnd, path);
+    }
+
+    bool ValidName(const std::wstring& name) {
+        if (!name.empty() && name.size() <= 255 && name.back() != L'.' && name.back() != L' ' &&
+            name.find_first_of(L"\\/:*?\"<>|") == std::wstring::npos &&
+            std::none_of(name.begin(), name.end(), [](wchar_t c) { return c < 32; })) return true;
+        MessageBoxW(hwnd, L"请输入有效的名称，不能包含路径。", L"FlowDesk", MB_OK | MB_ICONWARNING);
+        return false;
     }
 
     void ActionNewFolder(int idx) {
+        if (!panes[idx].tab().view.source) return;
         std::wstring name = L"新建文件夹";
-        if (!ShowPromptDialog(hwnd, L"新建文件夹", name, pal, dark)) return;
-        if (name.empty()) return;
+        if (!NamePrompt(NamePrompt::Action::NewFolder, pal, dark, textSize).Show(hwnd, name)) return;
+        if (!ValidName(name)) return;
         std::wstring dest = JoinPath(panes[idx].tab().path, name);
         if (!CreateDirectoryW(dest.c_str(), nullptr)) {
             MessageBoxW(hwnd, L"无法创建文件夹，名称可能无效或已存在。", L"FlowDesk", MB_OK | MB_ICONWARNING);
@@ -594,11 +696,14 @@ public:
     void ActionRename(int idx) {
         const Entry* e = PrimarySelection(idx);
         if (!e) return;
-        std::wstring name = e->name;
-        if (!ShowPromptDialog(hwnd, L"重命名", name, pal, dark)) return;
-        if (name.empty() || name == e->name) return;
-        std::wstring dest = JoinPath(panes[idx].tab().path, name);
-        if (!MoveFileW(e->path.c_str(), dest.c_str())) {
+        const auto directory = panes[idx].tab().path;
+        const auto original = e->name;
+        std::wstring name = original;
+        if (!NamePrompt(NamePrompt::Action::Rename, pal, dark, textSize).Show(hwnd, name)) return;
+        if (name.empty() || name == original || !ValidName(name)) return;
+        auto source = JoinPath(directory, original);
+        auto dest = JoinPath(directory, name);
+        if (!MoveFileW(source.c_str(), dest.c_str())) {
             MessageBoxW(hwnd, L"重命名失败，请检查名称或文件占用状态。", L"FlowDesk", MB_OK | MB_ICONWARNING);
             return;
         }
@@ -608,7 +713,9 @@ public:
     void ActionDelete(int idx) {
         auto paths = SelectedPaths(idx);
         if (paths.empty()) return;
-        std::wstring msg = L"确定将所选的 " + std::to_wstring(paths.size()) + L" 项移至回收站？";
+        std::wstring target = paths.size() == 1 ? L"“" + ShortName(paths[0]) + L"”" :
+            L"所选的 " + std::to_wstring(paths.size()) + L" 项";
+        std::wstring msg = L"删除" + target + L"？\n无法移入回收站的项目可能会被永久删除。";
         if (MessageBoxW(hwnd, msg.c_str(), L"删除确认", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) return;
         RunShellOp(hwnd, FO_DELETE, paths, L"");
         RefreshVisiblePanes();
@@ -620,17 +727,24 @@ public:
     }
 
     void ActionPaste(int idx) {
-        if (ClipboardPasteFiles(hwnd, panes[idx].tab().path)) RefreshVisiblePanes();
+        const auto& t = panes[idx].tab();
+        if (t.view.source && ClipboardPasteFiles(hwnd, t.path)) RefreshVisiblePanes();
     }
 
     // Inline Win32 EDIT for address / filter
     static LRESULT CALLBACK InlineEditProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         auto* app = (App*)GetWindowLongPtrW(h, GWLP_USERDATA);
         if (msg == WM_KEYDOWN) {
+            if (wp == VK_TAB) {
+                bool back = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+                app->CloseInlineEdit(app->editIsFilter);
+                app->StepFocus(back);
+                return 0;
+            }
             if (wp == VK_RETURN) { app->CloseInlineEdit(true); return 0; }
             if (wp == VK_ESCAPE) { app->CloseInlineEdit(false); return 0; }
         } else if (msg == WM_KILLFOCUS) {
-            app->CloseInlineEdit(app->editIsFilter);
+            app->CloseInlineEdit(app->editIsFilter, false);
             return 0;
         }
         return CallWindowProcW(app->origEditProc, h, msg, wp, lp);
@@ -640,20 +754,23 @@ public:
         CloseInlineEdit(false);
         editPane = paneIdx;
         editIsFilter = isFilter;
+        originalFilter = isFilter ? panes[paneIdx].tab().query : L"";
         const RectF& r = isFilter ? panes[paneIdx].filterBoxRect : panes[paneIdx].pathBoxRect;
         if (r.empty()) return;
 
         float scale = dpi / 96.0f;
-        int x = (int)((r.x + (isFilter ? 24.0f : 6.0f)) * scale);
-        int y = (int)((r.y + 4.0f) * scale);
-        int w = std::max(40, (int)((r.w - (isFilter ? 30.0f : 12.0f)) * scale));
-        int h = std::max(18, (int)((r.h - 8.0f) * scale));
+        int x = (int)((r.x + (isFilter ? FilterInset : 6.0f)) * scale);
+        int y = (int)((r.y + (r.h - (textSize + 5.f)) * 0.5f) * scale);
+        int w = std::max(40, (int)((r.w - (isFilter ? FilterInset + 34.f : 12.f)) * scale));
+        int h = (int)std::ceil((textSize + 5.f) * scale);
 
         const std::wstring& initText = isFilter ? panes[paneIdx].tab().query : panes[paneIdx].tab().path;
         hEdit = CreateWindowExW(0, L"EDIT", initText.c_str(),
                                 WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
                                 x, y, w, h, hwnd, (HMENU)(INT_PTR)ID_INLINE_EDIT, GetModuleHandleW(nullptr), nullptr);
         if (!hEdit) return;
+        editAccessId = ++nextAccessId;
+        NameEdit(hEdit, isFilter ? L"筛选当前文件夹" : L"文件夹路径");
         if (hEditFont) DeleteObject(hEditFont);
         hEditFont = CreateFontW(-(int)((textSize - 1.0f) * scale), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                 OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei UI");
@@ -665,7 +782,7 @@ public:
         Invalidate();
     }
 
-    void CloseInlineEdit(bool commit) {
+    void CloseInlineEdit(bool commit, bool returnFocus = true) {
         if (!hEdit) return;
         HWND h = hEdit;
         int pIdx = editPane;
@@ -677,17 +794,18 @@ public:
         int len = GetWindowTextLengthW(h);
         text.resize(len);
         GetWindowTextW(h, text.data(), len + 1);
+        NameEdit(h, nullptr);
+        SetWindowLongPtrW(h, GWLP_WNDPROC, (LONG_PTR)origEditProc);
         DestroyWindow(h);
 
-        if (commit && pIdx >= 0 && pIdx < 4) {
+        if (pIdx >= 0 && pIdx < layoutCount) {
             if (isF) {
-                panes[pIdx].tab().query = text;
-                ApplyPaneFilterSort(pIdx, true);
-            } else if (!text.empty()) {
+                FilterChanged(pIdx, commit ? text : originalFilter, true);
+            } else if (commit && !text.empty()) {
                 NavigatePane(pIdx, text);
             }
         }
-        SetFocus(hwnd);
+        if (returnFocus) SetFocus(hwnd);
         Invalidate();
     }
 
@@ -720,42 +838,66 @@ public:
         t->DrawTextW(s.c_str(), (UINT32)s.size(), fmt, r.d2d(), brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
     }
 
-    void DrawFolderIcon(ID2D1RenderTarget* t, float cx, float cy, float scale = 1.0f) {
-        float w = 16.0f * scale, h = 13.0f * scale;
-        float x = cx - w * 0.5f, y = cy - h * 0.5f;
-        FillRect(t, { x, y + 1.0f * scale, 6.5f * scale, 4.0f * scale }, pal.folderBack, 1.8f * scale);
-        FillRect(t, { x, y + 2.5f * scale, w, h - 2.5f * scale }, pal.folderBack, 2.2f * scale);
-        FillRect(t, { x, y + 4.3f * scale, w, h - 4.3f * scale }, pal.folderFront, 2.2f * scale);
+    void DrawIcon(ID2D1RenderTarget* t, Icon icon, RectF box, D2D1_COLOR_F color,
+                  float size = 19, float weight = 1.8f, float fill = 0) {
+        icons.Draw(d2dFactory.Get(), t, brush.Get(), icon, box, color, size, weight, fill);
+    }
+
+    void DrawEntryIcon(ID2D1RenderTarget* t, const Entry& file, RectF box, float size) {
+        Icon icon = Icon::File;
+        switch (file.kind) {
+        case FileKind::Folder: icon = Icon::Folder; break;
+        case FileKind::Document: icon = Icon::Document; break;
+        case FileKind::Image: icon = Icon::Picture; break;
+        case FileKind::Video: icon = Icon::Video; break;
+        case FileKind::Music: icon = Icon::Music; break;
+        case FileKind::Archive: icon = Icon::Archive; break;
+        case FileKind::Application: icon = Icon::Application; break;
+        case FileKind::Sheet: icon = Icon::Sheet; break;
+        case FileKind::Presentation: icon = Icon::Presentation; break;
+        case FileKind::Code: icon = Icon::Code; break;
+        case FileKind::Generic: break;
+        }
+        DrawIcon(t, icon, box, file.folder ? pal.folder : pal.muted, size,
+                 size > 24 ? 1.25f : 1.65f, file.folder ? 0.16f : 0);
+    }
+
+    void IconButton(ID2D1RenderTarget* t, RectF rect, HitKind kind, Icon icon, bool hover,
+                    int index = 0, bool on = false, float size = 19) {
+        const bool pane = kind >= HitKind::PaneTab && kind <= HitKind::PaneScrollbar;
+        const bool enabled = Enabled(kind, pane ? index : activePane);
+        const bool danger = kind == HitKind::CmdDelete && enabled && hover;
+        if (on || (hover && enabled))
+            FillRect(t, rect, danger ? pal.dangerTint : on ? pal.tint : pal.hover, 8);
+        auto color = danger ? pal.danger : on ? pal.accent : hover ? pal.ink : pal.sub;
+        if (!enabled) color = WithAlpha(pal.muted, 0.42f);
+        DrawIcon(t, icon, rect, color, size, on ? 2.f : 1.8f, on && icon == Icon::Star ? 1.f : 0.f);
+        AddHit(rect, kind, index);
     }
 
     void DrawBrandMark(ID2D1RenderTarget* t, RectF r) {
-        FillRect(t, r, pal.accent, 6.0f);
-        RectF in = r.inset(5.0f, 5.0f);
-        float gap = 2.0f;
-        float lw = (in.w - gap) * 0.44f;
-        float rw = in.w - gap - lw;
-        float th = (in.h - gap) * 0.52f;
-        FillRect(t, { in.x, in.y, lw, in.h }, D2D1::ColorF(1, 1, 1, 0.96f), 1.5f);
-        FillRect(t, { in.x + lw + gap, in.y, rw, th }, D2D1::ColorF(1, 1, 1, 0.72f), 1.5f);
-        FillRect(t, { in.x + lw + gap, in.y + th + gap, rw, in.h - th - gap }, D2D1::ColorF(1, 1, 1, 0.45f), 1.5f);
+        FillRect(t, r, pal.accent, 7);
+        const auto inner = r.inset(5, 5);
+        FillRect(t, {inner.x, inner.y, 6, inner.h}, pal.onAccent, 1.6f);
+        FillRect(t, {inner.x + 8, inner.y, 6, 6}, pal.onAccent, 1.6f);
+        FillRect(t, {inner.x + 8, inner.y + 8, 6, 6}, WithAlpha(pal.onAccent, 0.62f), 1.6f);
     }
 
-    ID2D1Bitmap* GetOrUploadBitmap(ID2D1RenderTarget* t, const std::wstring& path, bool isVideo) {
-        if (auto it = thumbBitmaps.find(path); it != thumbBitmaps.end()) return it->second.Get();
+    ID2D1Bitmap* GetOrUploadBitmap(ID2D1RenderTarget* t, const TabState& tab, const Entry& e, bool video) {
+        ThumbKey key{tab.PathFor(e), e.modKey, e.bytes, thumbEdge};
+        if (auto* hit = thumbBitmaps.Find(key)) return hit->Get();
         DecodedImage img;
-        if (thumbs.TryGetThumb(path, img) && img.width > 0 && img.height > 0) {
-            ComPtr<ID2D1Bitmap> bmp;
-            D2D1_BITMAP_PROPERTIES props = D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
-            if (SUCCEEDED(t->CreateBitmap(D2D1::SizeU(img.width, img.height), img.bgra.data(), img.width * 4, props, &bmp))) {
-                auto* ptr = bmp.Get();
-                if (thumbBitmaps.size() > 160) thumbBitmaps.clear();
-                thumbBitmaps[path] = std::move(bmp);
-                return ptr;
-            }
-        } else if (!thumbs.IsFailed(path)) {
-            thumbs.RequestThumb(path, isVideo);
+        if (!thumbs.TakeThumb(key, img)) {
+            missing.push_back({std::move(key), video});
+            return nullptr;
         }
-        return nullptr;
+        ComPtr<ID2D1Bitmap> bmp;
+        auto props = D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+        if (FAILED(t->CreateBitmap(D2D1::SizeU(img.width, img.height), img.bgra.data(), img.width * 4, props, &bmp)))
+            return nullptr;
+        thumbBitmaps.Put(key, std::move(bmp), img.bgra.size());
+        auto* uploaded = thumbBitmaps.Find(key);
+        return uploaded ? uploaded->Get() : nullptr;
     }
 
     void DrawRoundedBitmap(ID2D1RenderTarget* t, ID2D1Bitmap* bmp, RectF box, float radius) {
@@ -764,35 +906,246 @@ public:
         float s = std::min(box.w / sz.width, box.h / sz.height);
         float dw = sz.width * s, dh = sz.height * s;
         RectF dst = { box.x + (box.w - dw) * 0.5f, box.y + (box.h - dh) * 0.5f, dw, dh };
-        ComPtr<ID2D1RoundedRectangleGeometry> geo;
-        d2dFactory->CreateRoundedRectangleGeometry(dst.rounded(radius), &geo);
-        ComPtr<ID2D1Layer> layer;
-        if (geo && SUCCEEDED(t->CreateLayer(&layer))) {
-            t->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(), geo.Get()), layer.Get());
+        if (!imageBrush) t->CreateBitmapBrush(bmp, &imageBrush);
+        if (!imageBrush) {
             t->DrawBitmap(bmp, dst.d2d(), 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
-            t->PopLayer();
-        } else {
-            t->DrawBitmap(bmp, dst.d2d(), 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+            return;
         }
+        imageBrush->SetBitmap(bmp);
+        imageBrush->SetTransform(D2D1::Matrix3x2F(s, 0, 0, s, dst.x, dst.y));
+        t->FillRoundedRectangle(dst.rounded(radius), imageBrush.Get());
+        imageBrush->SetBitmap(nullptr);
     }
 
     void AddHit(RectF r, HitKind k, int a = 0, int b = 0, const std::wstring& str = L"") {
-        hits.push_back({ r, k, a, b, str });
+        if (k == HitKind::PaneItem || k == HitKind::SideLink || k == HitKind::SideDrive) {
+            // D2D clips the drawing, but hit testing must be clipped separately.
+            const auto& clip = k == HitKind::PaneItem ? panes[a].listRect : sideRect;
+            float top = std::max(r.y, clip.y);
+            r.h = std::min(r.bottom(), clip.bottom()) - top;
+            r.y = top;
+            if (r.empty()) return;
+        }
+        hits.push_back({r, k, a, b, str, (unsigned)a < 4 ? panes[a].revision : 0});
     }
 
-    bool IsHovered(HitKind k, int a = 0, int b = 0) const {
-        if (hoverIdx < 0 || hoverIdx >= (int)hits.size()) return false;
-        const auto& h = hits[hoverIdx];
-        return h.kind == k && h.a == a && h.b == b;
+    bool Enabled(HitKind k, int idx) const {
+        const auto& tab = panes[idx].tab();
+        switch (k) {
+        case HitKind::CmdCut: case HitKind::CmdCopy: case HitKind::CmdDelete:
+            return !tab.selected.empty();
+        case HitKind::CmdRename: return tab.selected.size() == 1;
+        case HitKind::CmdPaste: return tab.view.source && IsClipboardFormatAvailable(CF_HDROP);
+        case HitKind::CmdNew: case HitKind::CmdExplore:
+            return tab.view.source != nullptr;
+        case HitKind::PaneBack: return !tab.back.empty();
+        case HitKind::PaneFwd: return !tab.forward.empty();
+        case HitKind::PaneUp: return !ParentPath(tab.path).empty();
+        case HitKind::FontDec: return textSize > 13;
+        case HitKind::FontInc: return textSize < 18;
+        case HitKind::PreviewZoomOut: return previewZoom > 1.f;
+        case HitKind::PreviewZoomIn: return previewZoom < 8.f;
+        default: return true;
+        }
     }
 
-    bool IsHoveredStr(HitKind k, const std::wstring& s) const {
-        if (hoverIdx < 0 || hoverIdx >= (int)hits.size()) return false;
-        const auto& h = hits[hoverIdx];
-        return h.kind == k && EqualsICase(h.str, s);
+    bool Enabled(const HitZone& h) const {
+        return ValidHit(h) && Enabled(h.kind,
+            h.kind >= HitKind::PaneTab && h.kind <= HitKind::PaneScrollbar ? h.a : activePane);
     }
 
-    float RowHeight() const { return (float)textSize + 20.0f; }
+    std::wstring Name(const HitZone& h) const {
+        if (!ValidHit(h)) return {};
+        switch (h.kind) {
+        case HitKind::WinMin: return L"最小化";
+        case HitKind::WinMax: return IsZoomed(hwnd) ? L"还原" : L"最大化";
+        case HitKind::WinClose: return L"关闭窗口";
+        case HitKind::LayoutBtn: return h.a == 1 ? L"单栏" : h.a == 2 ? L"双栏" : L"四格";
+        case HitKind::FontDec: return L"减小字号";
+        case HitKind::FontInc: return L"增大字号";
+        case HitKind::ThemeDot: return Themes[std::clamp(h.a, 0, ThemeCount - 1)].name;
+        case HitKind::SidebarToggle: return sideRect.empty() ? L"展开侧栏" : L"收起侧栏";
+        case HitKind::DarkToggle: return dark ? L"切换到浅色模式" : L"切换到深色模式";
+        case HitKind::SideLink:
+            if (h.a == 0) for (const auto& q : quickLinks) if (q.path == h.str) return q.name;
+            return ShortName(h.str);
+        case HitKind::SideDrive:
+            for (const auto& d : drives)
+                if (d.root == h.str && !d.freeStr.empty()) return d.label + L"  可用 " + d.freeStr;
+            return h.str;
+        case HitKind::SidePin: return Pinned() ? L"取消收藏" : L"收藏当前文件夹";
+        case HitKind::CmdNew: return L"新建文件夹";
+        case HitKind::CmdCut: return L"剪切";
+        case HitKind::CmdCopy: return L"复制";
+        case HitKind::CmdPaste: return L"粘贴";
+        case HitKind::CmdRename: return L"重命名";
+        case HitKind::CmdDelete: return L"删除";
+        case HitKind::CmdExplore: return L"在资源管理器中打开";
+        case HitKind::CmdPreview: return showPreview ? L"关闭预览" : L"打开预览";
+        case HitKind::PaneTab: return panes[h.a].tabs[h.b].path;
+        case HitKind::PaneTabClose: return L"关闭标签页 " + ShortName(panes[h.a].tabs[h.b].path);
+        case HitKind::PaneTabsMenu: return L"所有标签页";
+        case HitKind::PaneNewTab: return L"新建标签页";
+        case HitKind::PaneViewList: return L"详细列表";
+        case HitKind::PaneViewTile: return L"缩略图";
+        case HitKind::PaneBack: return L"后退";
+        case HitKind::PaneFwd: return L"前进";
+        case HitKind::PaneUp: return L"上一级";
+        case HitKind::PaneRefresh: return L"刷新";
+        case HitKind::PaneCrumb: return h.str.empty() ? L"编辑路径" : h.str;
+        case HitKind::PaneCrumbBlank: return L"编辑路径";
+        case HitKind::PaneFilterBox: return L"筛选当前文件夹";
+        case HitKind::PaneFilterClear: return L"清除筛选";
+        case HitKind::PaneSortCol: return h.b == 0 ? L"按名称排序" : h.b == 1 ? L"按修改时间排序" : L"按大小排序";
+        case HitKind::PaneItem: return panes[h.a].tab().view[h.b].name;
+        case HitKind::PreviewClose: return L"关闭预览";
+        case HitKind::PreviewZoomOut: return L"缩小";
+        case HitKind::PreviewZoomReset: return L"适应窗口";
+        case HitKind::PreviewZoomIn: return L"放大";
+        case HitKind::PreviewImage: return previewEntry.name;
+        default: return {};
+        }
+    }
+
+    const wchar_t* Shortcut(HitKind k) const {
+        switch (k) {
+        case HitKind::WinClose: return L"Alt+F4";
+        case HitKind::SidebarToggle: return L"Ctrl+B";
+        case HitKind::PaneNewTab: return L"Ctrl+T";
+        case HitKind::PaneViewList: return L"Ctrl+1";
+        case HitKind::PaneViewTile: return L"Ctrl+2";
+        case HitKind::PaneBack: return L"Alt+←";
+        case HitKind::PaneFwd: return L"Alt+→";
+        case HitKind::PaneUp: return L"Backspace";
+        case HitKind::PaneRefresh: return L"F5";
+        case HitKind::PaneCrumbBlank: return L"Ctrl+L";
+        case HitKind::PaneFilterBox: return L"Ctrl+F";
+        case HitKind::CmdCut: return L"Ctrl+X";
+        case HitKind::CmdCopy: return L"Ctrl+C";
+        case HitKind::CmdPaste: return L"Ctrl+V";
+        case HitKind::CmdRename: return L"F2";
+        case HitKind::CmdDelete: return L"Delete";
+        case HitKind::CmdNew: return L"Ctrl+Shift+N";
+        case HitKind::CmdPreview: return L"Alt+P";
+        case HitKind::PreviewClose: return L"Esc";
+        default: return L"";
+        }
+    }
+
+    void InitTooltips() {
+        INITCOMMONCONTROLSEX init{sizeof(init), ICC_WIN95_CLASSES};
+        InitCommonControlsEx(&init);
+        tooltip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr,
+            WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX, 0, 0, 0, 0, hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
+        if (!tooltip) return;
+        TOOLINFOW info{sizeof(info)};
+        info.hwnd = hwnd;
+        info.uFlags = TTF_SUBCLASS;
+        info.uId = 1;
+        info.lpszText = tipText.data();
+        SendMessageW(tooltip, TTM_ADDTOOLW, 0, (LPARAM)&info);
+        SendMessageW(tooltip, TTM_SETMAXTIPWIDTH, 0, MulDiv(440, (int)dpi, 96));
+    }
+
+    RECT Pixels(RectF r) const {
+        const float s = dpi / 96.f;
+        return {(LONG)std::floor(r.x * s), (LONG)std::floor(r.y * s),
+                (LONG)std::ceil(r.right() * s), (LONG)std::ceil(r.bottom() * s)};
+    }
+
+    void ShowTip(int index) {
+        if (!tooltip || (index < 0 && tipText.empty())) return;
+        SendMessageW(tooltip, TTM_POP, 0, 0);
+        TOOLINFOW info{sizeof(info)};
+        info.hwnd = hwnd;
+        info.uId = 1;
+        tipText.clear();
+        if ((size_t)index < hits.size()) {
+            const auto& h = hits[index];
+            tipText = Name(h);
+            if (h.kind == HitKind::SideLink) tipText = h.str;
+            if (h.kind == HitKind::PaneCrumbBlank) tipText = panes[h.a].tab().path;
+            auto shortcut = Shortcut(h.kind);
+            if (*shortcut) tipText += std::wstring(L"   ") + shortcut;
+            if (!tipText.empty()) info.rect = Pixels(h.rect);
+        }
+        info.lpszText = tipText.data();
+        SendMessageW(tooltip, TTM_NEWTOOLRECTW, 0, (LPARAM)&info);
+        SendMessageW(tooltip, TTM_UPDATETIPTEXTW, 0, (LPARAM)&info);
+    }
+
+    float RowHeight() const { return (float)textSize + 22.f; }
+
+    float RowHeight(const PaneState& p) const {
+        if (!p.tiles) {
+            const float ideal = RowHeight();
+            if (p.listRect.empty() || p.bounds.h >= 380) return ideal;
+            const float available = std::max(1.f, p.listRect.h - 8);
+            const float rows = std::ceil(available / ideal);
+            const float fitted = std::floor(available / rows);
+            return fitted >= textSize + 14.f ? fitted : ideal;
+        }
+        if (p.listRect.empty()) return TileHeight;
+        // Fit the last row (including its filenames) if shrinking the artwork
+        // slightly is enough. A very short pane can always show at least one row.
+        const float height = std::max(76.f, p.listRect.h - 10);
+        const float rows = std::ceil(height / TileHeight);
+        const float fitted = height / rows;
+        return rows == 1 || fitted >= CompactTileHeight ? fitted : TileHeight;
+    }
+
+    int Columns(const PaneState& p) const {
+        return p.tiles ? std::max(1, (int)((p.listRect.w - 22.0f) / 132.0f)) : 1;
+    }
+
+    void RevealFocus(int idx) {
+        auto& p = panes[idx];
+        auto& t = p.tab();
+        if ((size_t)t.focusIdx >= t.view.size() || p.listRect.empty()) return;
+        const float rowH = RowHeight(p);
+        const int row = t.focusIdx / Columns(p);
+        const float top = row * rowH;
+        if (top < t.scrollY) t.scrollY = top;
+        else if (top + rowH + (p.tiles ? 6.f : 4.f) > t.scrollY + p.listRect.h) {
+            // Align programmatic scrolling to whole rows. Otherwise the tail of
+            // the previous filename can peek out just below the column headers.
+            const float space = p.listRect.h - (p.tiles ? 10.f : 8.f);
+            const int fit = std::max(1, (int)std::floor(space / rowH + 0.001f));
+            t.scrollY = std::max(0, row + 1 - fit) * rowH;
+        }
+    }
+
+    void SetTiles(int idx, bool tiles) {
+        panes[idx].tiles = tiles;
+        UpdatePreview();
+        Invalidate();
+    }
+
+    // Reflow only after the new list rectangle is known. Expanding the sidebar,
+    // opening the inspector or changing font size can all change the column count.
+    void LayoutRows(int idx, RectF list) {
+        auto& p = panes[idx];
+        auto& tab = p.tab();
+        const float oldHeight = p.listRect.h;
+        const float oldRow = p.renderedRowHeight;
+        const int oldCols = p.renderedColumns;
+        p.listRect = list;
+        const float row = RowHeight(p);
+        const int cols = Columns(p);
+        p.renderedRowHeight = row;
+        p.renderedColumns = cols;
+        p.contentHeight = ((tab.view.size() + cols - 1) / cols) * row + (p.tiles ? 10 : 8);
+        if (oldRow > 0 && (row != oldRow || cols != oldCols || list.h != oldHeight)) {
+            const float focusY = (tab.focusIdx / oldCols) * oldRow;
+            const bool focused = tab.focusIdx >= 0 && focusY < tab.scrollY + oldHeight &&
+                                 focusY + oldRow > tab.scrollY;
+            const float top = tab.scrollY / oldRow;
+            const int first = (int)top * oldCols;
+            tab.scrollY = (first / cols + (top - std::floor(top))) * row;
+            if (focused) RevealFocus(idx);
+        }
+        ClampScroll(idx);
+    }
 
     void ClampScroll(int idx) {
         auto& p = panes[idx];
@@ -802,268 +1155,329 @@ public:
         t.scrollY = std::clamp(t.scrollY, 0.0f, maxScroll);
     }
 
+    void DrawWorkspace(ID2D1RenderTarget* t, float width, float height, float sideW) {
+        t->Clear(pal.card);
+        if (sideW <= 0) return;
+        if (!sidebarBrush) {
+            D2D1_GRADIENT_STOP stops[] = {{0, pal.sidebarTop}, {1, pal.sidebarBottom}};
+            ComPtr<ID2D1GradientStopCollection> colors;
+            if (SUCCEEDED(t->CreateGradientStopCollection(stops, 2, &colors))) {
+                t->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties(
+                    {0, 0}, {0, height}), colors.Get(), &sidebarBrush);
+            }
+        }
+        const RectF background{0, 0, sideW + 18, height};
+        if (sidebarBrush) {
+            sidebarBrush->SetEndPoint({0, height});
+            t->FillRectangle(background.d2d(), sidebarBrush.Get());
+        } else FillRect(t, background, pal.sidebarTop);
+
+        // A single white (or charcoal) canvas. Extend the right corners outside the client area.
+        const RectF canvas{sideW, 0, width - sideW + 18, height};
+        FillRect(t, canvas, pal.card, 16);
+        StrokeRect(t, {sideW - 1, -1, canvas.w + 1, height + 2}, WithAlpha(pal.ink, 0.055f), 17);
+    }
+
+    template<typename Hover, typename PathHover>
+    void RenderSidebar(ID2D1RenderTarget* t, float w, float h, Hover& hover, PathHover& pathHover) {
+        sideRect = {};
+        if (w <= 0) return;
+        DrawBrandMark(t, {19, 16, 24, 24});
+        DrawTxt(t, L"FlowDesk", {53, 0, w - 103, ToolbarHeight}, fmtTitle.Get(), pal.ink);
+        IconButton(t, {w - 44, 12, 32, 32}, HitKind::SidebarToggle, Icon::Sidebar,
+                   hover(HitKind::SidebarToggle), 0, false, 20);
+
+        const bool compact = h < 640;
+        const float linkH = compact ? std::max(32.f, textSize + 16.f) : textSize + 23.f;
+        const float driveH = linkH + (compact ? 10 : 14);
+        const float headingH = compact ? 26.f : 30.f;
+        const float gap = compact ? 10.f : 16.f;
+        const float inset = compact ? 8.f : 10.f;
+        const float footerH = 62;
+        sideRect = {0, ToolbarHeight, w, h - ToolbarHeight - footerH};
+        const float needed = inset + headingH + linkH * quickLinks.size() +
+            (pins.empty() ? 0 : (gap + headingH + linkH * pins.size())) +
+            (drives.empty() ? 0 : (gap + headingH + driveH * drives.size())) + inset;
+        sideGroups[0] = {inset + headingH, linkH, (int)quickLinks.size()};
+        sideGroups[1] = {sideGroups[0].top + linkH * quickLinks.size() + gap + headingH,
+                         linkH, (int)pins.size()};
+        sideGroups[2] = {needed - inset - driveH * drives.size(), driveH, (int)drives.size()};
+        sideLimit = std::max(0.f, needed - sideRect.h);
+        sideOffset = std::clamp(sideOffset, 0.f, sideLimit);
+        t->PushAxisAlignedClip(sideRect.d2d(), D2D1_ANTIALIAS_MODE_ALIASED);
+        float y = sideRect.y + inset - sideOffset;
+        const auto& location = panes[activePane].tab().path;
+        auto section = [&](const wchar_t* title) {
+            DrawTxt(t, title, {22, y, w - 36, headingH}, fmtMicro.Get(), pal.muted);
+            y += headingH;
+        };
+        int sideIndex = 0;
+        auto backdrop = [&](RectF r, const std::wstring& path, HitKind kind, int group) {
+            bool match = EqualsICase(location, path);
+            if (match) FillRect(t, r, WithAlpha(pal.accent, dark ? 0.115f : 0.085f), 9);
+            else if (pathHover(kind, group, path)) FillRect(t, r, pal.hover, 9);
+            AddHit(r, kind, group, sideIndex, path);
+            return match;
+        };
+        auto link = [&](Icon icon, const std::wstring& name, const std::wstring& path, int group = 0) {
+            const RectF r{10, y + 1, w - 20, linkH - 2};
+            y += linkH;
+            ++sideIndex;
+            if (r.bottom() <= sideRect.y || r.y >= sideRect.bottom()) return;
+            bool match = backdrop(r, path, HitKind::SideLink, group);
+            DrawIcon(t, icon, {r.x + 10, r.y, 22, r.h}, match ? pal.accent : pal.sub, 19);
+            DrawTxt(t, name, {r.x + 42, r.y, r.w - 54, r.h},
+                    match ? fmtBodyBold.Get() : fmtBody.Get(), match ? pal.accent : pal.ink);
+        };
+
+        section(L"快速访问");
+        for (const auto& q : quickLinks) link(q.icon, q.name, q.path);
+        if (!pins.empty()) {
+            y += gap;
+            section(L"收藏");
+            for (const auto& pin : pins) link(Icon::Folder, ShortName(pin), pin, 1);
+        }
+        if (!drives.empty()) {
+            y += gap;
+            section(L"驱动器");
+        }
+        for (const auto& d : drives) {
+            RectF r{10, y + 1, w - 20, driveH - 2};
+            y += driveH;
+            ++sideIndex;
+            if (r.bottom() <= sideRect.y || r.y >= sideRect.bottom()) continue;
+            bool match = backdrop(r, d.root, HitKind::SideDrive, 0);
+            const auto color = match ? pal.accent : pal.sub;
+            DrawIcon(t, Icon::Drive, {r.x + 10, r.y + 3, 22, r.h - 18}, color, 19);
+            float labelW = textSize * 4.1f;
+            DrawTxt(t, d.label, {r.x + 42, r.y + 3, labelW, r.h - 18},
+                    match ? fmtBodyBold.Get() : fmtBody.Get(), match ? pal.accent : pal.ink);
+            DrawTxt(t, d.freeStr, {r.x + 42 + labelW, r.y + 3, r.w - 54 - labelW, r.h - 18},
+                    fmtMicro.Get(), pal.muted, DWRITE_TEXT_ALIGNMENT_TRAILING);
+            if (!d.freeStr.empty()) {
+                RectF track{r.x + 42, r.bottom() - 12, r.w - 54, 3};
+                FillRect(t, track, WithAlpha(pal.ink, 0.1f), 1.5f);
+                track.w = std::clamp(track.w * d.usedRatio, 3.f, track.w);
+                FillRect(t, track, d.usedRatio > 0.88f ? pal.danger : WithAlpha(color, 0.76f), 1.5f);
+            }
+        }
+        t->PopAxisAlignedClip();
+        if (sideLimit > 0) {
+            const float thumbH = sideRect.h * sideRect.h / needed;
+            float top = sideRect.y + (sideRect.h - thumbH) * sideOffset / sideLimit;
+            FillRect(t, {w - 5, top, 3, thumbH}, WithAlpha(pal.muted, 0.35f), 1.5f);
+        }
+
+        // Keep appearance controls accessible when the list of pinned folders scrolls.
+        float fy = h - footerH;
+        DrawLine(t, 17, fy + 0.5f, w - 17, fy + 0.5f, WithAlpha(pal.ink, 0.09f));
+        float x = (w - 200) * 0.5f;
+        auto fontButton = [&](HitKind kind, const wchar_t* label) {
+            RectF r{x, fy + 15, 28, 32};
+            bool enabled = Enabled(kind, activePane);
+            if (enabled && hover(kind)) FillRect(t, r, pal.hover, 7);
+            DrawTxt(t, label, r, fmtSmallBold.Get(), enabled ? pal.sub : WithAlpha(pal.muted, 0.45f),
+                    DWRITE_TEXT_ALIGNMENT_CENTER);
+            AddHit(r, kind);
+            x += r.w;
+        };
+        fontButton(HitKind::FontDec, L"A−");
+        DrawTxt(t, std::to_wstring(textSize), {x, fy + 15, 22, 32},
+                fmtSmall.Get(), pal.muted, DWRITE_TEXT_ALIGNMENT_CENTER);
+        x += 22;
+        fontButton(HitKind::FontInc, L"A+");
+        x += 3;
+        for (int k = 0; k < ThemeCount; ++k) {
+            RectF r{x, fy + 15, 22, 32};
+            bool on = k == themeIdx;
+            if (hover(HitKind::ThemeDot, k)) FillRect(t, r, pal.hover, 8);
+            auto color = pal.themeDots[k];
+            const float radius = on ? 8.f : 5.5f;
+            FillRect(t, {x + 11 - radius, r.y + 16 - radius, radius * 2, radius * 2},
+                     WithAlpha(color, on ? 1.f : 0.76f), radius);
+            if (on) DrawIcon(t, Icon::Check, r, pal.onAccent, 11, 3);
+            AddHit(r, HitKind::ThemeDot, k);
+            x += r.w;
+        }
+        IconButton(t, {x + 3, fy + 15, 30, 32}, HitKind::DarkToggle,
+                   dark ? Icon::Sun : Icon::Moon, hover(HitKind::DarkToggle));
+    }
+
+    template<typename Hover>
+    void RenderToolbar(ID2D1RenderTarget* t, float sideW, float width, Hover& hover) {
+        const bool compact = width - sideW < 800;
+        const float button = compact ? 32.f : 36.f;
+        float x = sideW + (compact ? 12 : 18);
+        if (sideW == 0) {
+            IconButton(t, {x, 11, 34, 34}, HitKind::SidebarToggle, Icon::Sidebar,
+                       hover(HitKind::SidebarToggle), 0, false, 20);
+            x += 44;
+        }
+
+        const bool enabled = Enabled(HitKind::CmdNew, activePane);
+        const float labelW = MeasureTextW(fmtSmallBold.Get(), L"新建文件夹");
+        const RectF create{x, 11, labelW + 48, 34};
+        FillRect(t, create, !enabled ? pal.surface : hover(HitKind::CmdNew) ? pal.accentHover : pal.accent, 17);
+        const auto primary = enabled ? pal.onAccent : pal.muted;
+        DrawIcon(t, Icon::Plus, {x + 11, 11, 18, 34}, primary, 18, 2);
+        DrawTxt(t, L"新建文件夹", {x + 33, 11, labelW + 2, 34}, fmtSmallBold.Get(), primary);
+        AddHit(create, HitKind::CmdNew);
+        x = create.right() + (compact ? 7 : 14);
+        auto cmd = [&](HitKind kind, Icon icon, bool on = false) {
+            IconButton(t, {x, 11, button, 34}, kind, icon, hover(kind), 0, on);
+            x += button;
+        };
+        cmd(HitKind::CmdCut, Icon::Cut);
+        cmd(HitKind::CmdCopy, Icon::Copy);
+        cmd(HitKind::CmdPaste, Icon::Paste);
+        if (!compact) {
+            DrawLine(t, x + 7.5f, 19, x + 7.5f, 37, pal.lineStrong);
+            x += 15;
+        }
+        cmd(HitKind::CmdRename, Icon::Rename);
+        cmd(HitKind::CmdDelete, Icon::Trash);
+
+        const float captionW = compact ? 36.f : 42.f;
+        const float captionX = width - 3 * captionW - 5;
+        const float previewW = compact ? button : 76.f;
+        const float switchW = compact ? 94.f : 108.f;
+        const float right = captionX - (compact ? 6 : 12);
+        const float previewX = right - previewW;
+        const float switchX = previewX - switchW - (compact ? 6 : 10);
+        x = switchX - 2 * button - (compact ? 6 : 12);
+        cmd(HitKind::SidePin, Icon::Star, Pinned());
+        cmd(HitKind::CmdExplore, Icon::External);
+
+        // The active layout has both a raised surface and a heavier glyph.
+        RectF group{switchX, 11, switchW, 34};
+        FillRect(t, group, pal.surface, 10);
+        const float segmentW = (switchW - 6) / 3;
+        auto layout = [&](int i, int count, Icon icon) {
+            RectF r{group.x + 3 + segmentW * i, group.y + 3, segmentW, 28};
+            const bool current = count == layoutCount;
+            if (current) {
+                FillRect(t, {r.x, r.y + 1, r.w, r.h}, WithAlpha(pal.ink, 0.08f), 8);
+                FillRect(t, r, dark ? pal.lineStrong : pal.card, 8);
+                StrokeRect(t, r, WithAlpha(pal.ink, 0.07f), 8);
+            } else if (hover(HitKind::LayoutBtn, count)) FillRect(t, r, pal.hover, 7);
+            DrawIcon(t, icon, r, current ? pal.accent : pal.muted, 19, current ? 2.f : 1.7f);
+            AddHit(r, HitKind::LayoutBtn, count);
+        };
+        layout(0, 1, Icon::Single);
+        layout(1, 2, Icon::Split);
+        layout(2, 4, Icon::Quad);
+
+        const RectF preview{previewX, 11, previewW, 34};
+        if (compact) {
+            IconButton(t, preview, HitKind::CmdPreview, Icon::Preview, hover(HitKind::CmdPreview), 0, showPreview);
+        } else {
+            if (showPreview || hover(HitKind::CmdPreview))
+                FillRect(t, preview, showPreview ? pal.tint : pal.hover, 10);
+            StrokeRect(t, preview, showPreview ? WithAlpha(pal.accent, 0.15f) : pal.lineStrong, 10);
+            auto color = showPreview ? pal.accent : pal.sub;
+            DrawIcon(t, Icon::Preview, {preview.x + 10, 11, 19, 34}, color);
+            DrawTxt(t, L"预览", {preview.x + 31, 11, 38, 34}, fmtSmall.Get(), color, DWRITE_TEXT_ALIGNMENT_CENTER);
+            AddHit(preview, HitKind::CmdPreview);
+        }
+
+        if (!compact) DrawLine(t, right + 10.5f, 18, right + 10.5f, 38, pal.line);
+        x = captionX;
+        auto caption = [&](HitKind k, Icon icon) {
+            RectF r{x, 10, captionW, 36};
+            const bool close = k == HitKind::WinClose && hover(k);
+            if (hover(k)) FillRect(t, r, close ? Hex(0xCD303A) : pal.hover, 8);
+            DrawIcon(t, icon, r, close ? Hex(0xFFFFFF) : pal.sub, 17, 1.65f);
+            // At a screen edge the window controls should still be clickable.
+            AddHit({x, 0, captionW + (k == HitKind::WinClose ? 5 : 0), r.bottom()}, k);
+            x += captionW;
+        };
+        caption(HitKind::WinMin, Icon::Minus);
+        caption(HitKind::WinMax, IsZoomed(hwnd) ? Icon::Restore : Icon::Maximize);
+        caption(HitKind::WinClose, Icon::Close);
+        DrawLine(t, sideW, ToolbarHeight - 0.5f, width, ToolbarHeight - 0.5f, pal.line);
+    }
+
     // Master Layout + Render
     void Render(ID2D1RenderTarget* t, float W, float H) {
-        auto prevHits = std::move(hits);
-        hits.clear();
-        hits.reserve(256);
+        missing.clear();
 
         // Preserve hover identity across frames
         HitKind hovKind = HitKind::None;
         int hovA = 0, hovB = 0;
         std::wstring hovStr;
-        if (hoverIdx >= 0 && hoverIdx < (int)prevHits.size()) {
-            hovKind = prevHits[hoverIdx].kind;
-            hovA = prevHits[hoverIdx].a;
-            hovB = prevHits[hoverIdx].b;
-            hovStr = prevHits[hoverIdx].str;
+        if (hoverIdx >= 0 && hoverIdx < (int)hits.size()) {
+            hovKind = hits[hoverIdx].kind;
+            hovA = hits[hoverIdx].a;
+            hovB = hits[hoverIdx].b;
+            hovStr = hits[hoverIdx].str;
         }
         auto isHov = [&](HitKind k, int a = 0, int b = 0) { return hovKind == k && hovA == a && hovB == b; };
-        auto isHovS = [&](HitKind k, const std::wstring& s) { return hovKind == k && EqualsICase(hovStr, s); };
+        auto isHovS = [&](HitKind k, int a, const std::wstring& s) { return hovKind == k && hovA == a && EqualsICase(hovStr, s); };
 
-        t->Clear(pal.base);
+        if (automation) previousHits.swap(hits);
+        hits.clear();
+        const bool autoSide = !showPreview || layoutCount == 1 || W >= 1060;
+        const float sideW = sidebarOverride.value_or(autoSide)
+            ? std::clamp(std::round(W * 0.19f), 212.f, 266.f) : 0.f;
+        DrawWorkspace(t, W, H, sideW);
+        RenderSidebar(t, sideW, H, isHov, isHovS);
+        RenderToolbar(t, sideW, W, isHov);
 
-        const float titleH = 44.0f;
-        const float statusH = 26.0f;
-        const bool showSide = !(showPreview && W < 1140.0f);
-        const float sideW = showSide ? 196.0f : 0.0f;
+        const float stageY = ToolbarHeight;
+        const float stageH = H - stageY;
+        const float inspW = showPreview ? std::clamp(std::round(W * 0.26f), 264.f, 424.f) : 0;
+        areaRect = {sideW, stageY, W - sideW - inspW, stageH};
 
-        // 1. Minimalist Integrated Titlebar
-        FillRect(t, { 0, 0, W, titleH }, pal.chrome);
-        DrawLine(t, 0, titleH - 0.5f, W, titleH - 0.5f, pal.line);
+        // Bound actual uploads on wide displays: one screen of square thumbnails
+        // must fit the bitmap cache, otherwise every repaint would re-decode them.
+        const int maxVisible = std::max(1, (int)(areaRect.w / 132.0f)) *
+                               std::max(1, (int)(areaRect.h / CompactTileHeight) + (layoutCount == 4 ? 4 : 2));
+        thumbEdge = std::min(224, (int)std::sqrt(ThumbEngine::BitmapBudget / (4.0 * maxVisible)));
+        thumbEdge = std::max(32, thumbEdge / 16 * 16);
 
-        DrawBrandMark(t, { 16, 11, 22, 22 });
-        float brandW = MeasureTextW(fmtBodyBold.Get(), L"FlowDesk");
-        DrawTxt(t, L"FlowDesk", { 46, 0, brandW + 4, titleH }, fmtBodyBold.Get(), pal.ink);
-        DrawTxt(t, L"C++", { 46 + brandW + 8, 1, 34, titleH }, fmtMicro.Get(), pal.muted);
-
-        // Layout buttons
-        float lx = showSide ? 204.0f : 154.0f;
-        struct LayBtn { int n; const wchar_t* ic; const wchar_t* lb; };
-        LayBtn lays[3] = { {1, L"\uE739", L"单栏"}, {2, L"\uE8A9", L"双栏"}, {4, L"\uE80A", L"四格"} };
-        for (auto& lb : lays) {
-            RectF r = { lx, 9, 64, 26 };
-            bool on = (layoutCount == lb.n);
-            if (on || isHov(HitKind::LayoutBtn, lb.n)) FillRect(t, r, pal.hover, 6.0f);
-            DrawTxt(t, lb.ic, { r.x + 8, r.y, 16, r.h }, fmtIcon.Get(), on ? pal.ink : pal.sub, DWRITE_TEXT_ALIGNMENT_CENTER);
-            DrawTxt(t, lb.lb, { r.x + 28, r.y, 34, r.h }, on ? fmtSmallBold.Get() : fmtSmall.Get(), on ? pal.ink : pal.sub);
-            AddHit(r, HitKind::LayoutBtn, lb.n);
-            lx += 68.0f;
-        }
-
-        // Caption buttons right
-        float rx = W - 6.0f;
-        auto drawCap = [&](HitKind k, const wchar_t* ic, bool isClose) {
-            rx -= 38.0f;
-            RectF r = { rx, 7, 36, 30 };
-            bool h = isHov(k);
-            if (h) FillRect(t, r, isClose ? Hex(0xDC2626) : pal.hover, 6.0f);
-            DrawTxt(t, ic, r, fmtIconSm.Get(), (h && isClose) ? Hex(0xFFFFFF) : (h ? pal.ink : pal.sub), DWRITE_TEXT_ALIGNMENT_CENTER);
-            AddHit(r, k);
+        auto split = [](float extent, float ratio, float minimum) {
+            const float half = std::max(0.f, extent / 2.f);
+            const float bound = std::min(minimum, half);
+            return std::clamp(extent * ratio, bound, std::max(bound, extent - bound));
         };
-        drawCap(HitKind::WinClose, L"\uE8BB", true);
-        drawCap(HitKind::WinMax, IsZoomed(hwnd) ? L"\uE923" : L"\uE922", false);
-        drawCap(HitKind::WinMin, L"\uE921", false);
-
-        rx -= 8.0f;
-        DrawLine(t, rx, 15, rx, 29, pal.line);
-        rx -= 8.0f;
-
-        // Dark mode icon toggle
-        rx -= 28.0f;
-        RectF darkR = { rx, 9, 28, 26 };
-        if (isHov(HitKind::DarkToggle)) FillRect(t, darkR, pal.hover, 6.0f);
-        DrawTxt(t, dark ? L"\uE706" : L"\uE708", darkR, fmtIcon.Get(), pal.sub, DWRITE_TEXT_ALIGNMENT_CENTER);
-        AddHit(darkR, HitKind::DarkToggle);
-        rx -= 8.0f;
-
-        // 3 Theme Dots
-        for (int k = 2; k >= 0; --k) {
-            rx -= 22.0f;
-            RectF dr = { rx, 9, 22, 26 };
-            if (isHov(HitKind::ThemeDot, k)) FillRect(t, dr, pal.hover, 6.0f);
-            float sz = (k == themeIdx) ? 13.0f : 10.0f;
-            auto col = pal.themeDots[k];
-            if (k != themeIdx) col.a = 0.45f;
-            FillRect(t, { dr.x + (dr.w - sz) * 0.5f, dr.y + (dr.h - sz) * 0.5f, sz, sz }, col, sz * 0.5f);
-            AddHit(dr, HitKind::ThemeDot, k);
-        }
-
-        rx -= 8.0f;
-        DrawLine(t, rx, 15, rx, 29, pal.line);
-        rx -= 8.0f;
-
-        // Font A- 14 A+
-        rx -= 28.0f;
-        RectF fInc = { rx, 9, 28, 26 };
-        if (isHov(HitKind::FontInc)) FillRect(t, fInc, pal.hover, 6.0f);
-        DrawTxt(t, L"A+", fInc, fmtSmall.Get(), pal.sub, DWRITE_TEXT_ALIGNMENT_CENTER);
-        AddHit(fInc, HitKind::FontInc);
-
-        rx -= 24.0f;
-        DrawTxt(t, std::to_wstring(textSize), { rx, 9, 24, 26 }, fmtSmall.Get(), pal.muted, DWRITE_TEXT_ALIGNMENT_CENTER);
-
-        rx -= 28.0f;
-        RectF fDec = { rx, 9, 28, 26 };
-        if (isHov(HitKind::FontDec)) FillRect(t, fDec, pal.hover, 6.0f);
-        DrawTxt(t, L"A−", fDec, fmtSmall.Get(), pal.sub, DWRITE_TEXT_ALIGNMENT_CENTER);
-        AddHit(fDec, HitKind::FontDec);
-
-        // 2. Minimalist Bottom Status Bar
-        float statusY = H - statusH;
-        FillRect(t, { 0, statusY, W, statusH }, pal.chrome);
-        DrawLine(t, 0, statusY + 0.5f, W, statusY + 0.5f, pal.line);
-        std::wstring stText = L"窗格 " + std::to_wstring(activePane + 1) + L"  ·  " + panes[activePane].tab().path;
-        DrawTxt(t, stText, { 14, statusY, W - 28, statusH }, fmtMicro.Get(), pal.muted);
-
-        // 3. Minimalist Sidebar
-        if (showSide) {
-            RectF sideR = { 0, titleH, sideW, H - titleH - statusH };
-            FillRect(t, sideR, pal.chrome);
-            DrawLine(t, sideW - 0.5f, titleH, sideW - 0.5f, statusY, pal.line);
-
-            float sy = titleH + 12.0f;
-            const std::wstring& curLoc = panes[activePane].tab().path;
-
-            auto drawSection = [&](const wchar_t* title) {
-                DrawTxt(t, title, { 18, sy, sideW - 24, 18 }, fmtMicro.Get(), pal.muted);
-                sy += 22.0f;
-            };
-            auto drawLink = [&](const std::wstring& ic, const std::wstring& name, const std::wstring& path) {
-                RectF r = { 8, sy, sideW - 16, 32 };
-                bool match = EqualsICase(curLoc, path);
-                if (match) FillRect(t, r, pal.tint, 6.0f);
-                else if (isHovS(HitKind::SideLink, path)) FillRect(t, r, pal.hover, 6.0f);
-                DrawTxt(t, ic, { r.x + 8, r.y, 18, r.h }, fmtIcon.Get(), match ? pal.accent : pal.sub, DWRITE_TEXT_ALIGNMENT_CENTER);
-                DrawTxt(t, name, { r.x + 34, r.y, r.w - 42, r.h }, match ? fmtBodyBold.Get() : fmtBody.Get(), pal.ink);
-                AddHit(r, HitKind::SideLink, 0, 0, path);
-                sy += 34.0f;
-            };
-
-            drawSection(L"快速访问");
-            for (const auto& q : quickLinks) drawLink(q.first, q.second.first, q.second.second);
-
-            if (!pins.empty()) {
-                sy += 10.0f;
-                drawSection(L"收藏");
-                for (const auto& pin : pins) drawLink(L"\uE734", ShortName(pin), pin);
-            }
-
-            sy += 10.0f;
-            drawSection(L"驱动器");
-            for (const auto& d : drives) {
-                if (sy + 42.0f > statusY - 46.0f) break;
-                RectF r = { 8, sy, sideW - 16, 38 };
-                bool match = EqualsICase(curLoc, d.root);
-                if (match) FillRect(t, r, pal.tint, 6.0f);
-                else if (isHovS(HitKind::SideDrive, d.root)) FillRect(t, r, pal.hover, 6.0f);
-                DrawTxt(t, L"\uEDA2", { r.x + 8, r.y + 4, 18, 18 }, fmtIcon.Get(), match ? pal.accent : pal.sub, DWRITE_TEXT_ALIGNMENT_CENTER);
-                DrawTxt(t, d.label, { r.x + 34, r.y + 3, 70, 20 }, match ? fmtBodyBold.Get() : fmtBody.Get(), pal.ink);
-                DrawTxt(t, d.freeStr, { r.x + 100, r.y + 3, r.w - 108, 20 }, fmtMicro.Get(), pal.muted, DWRITE_TEXT_ALIGNMENT_TRAILING);
-                // Whisper-thin 2.5px bar
-                RectF tr = { r.x + 34, r.y + 28, r.w - 42, 2.5f };
-                FillRect(t, tr, pal.line, 1.25f);
-                FillRect(t, { tr.x, tr.y, std::max(3.0f, tr.w * d.usedRatio), tr.h }, d.usedRatio > 0.88f ? pal.danger : pal.muted, 1.25f);
-                AddHit(r, HitKind::SideDrive, 0, 0, d.root);
-                sy += 40.0f;
-            }
-
-            // Bottom Pin button
-            RectF pinR = { 8, statusY - 40.0f, sideW - 16, 32 };
-            if (isHov(HitKind::SidePin)) FillRect(t, pinR, pal.hover, 6.0f);
-            DrawTxt(t, L"\uE728", { pinR.x + 8, pinR.y, 18, pinR.h }, fmtIcon.Get(), pal.sub, DWRITE_TEXT_ALIGNMENT_CENTER);
-            DrawTxt(t, L"收藏当前目录", { pinR.x + 34, pinR.y, pinR.w - 40, pinR.h }, fmtSmall.Get(), pal.sub);
-            AddHit(pinR, HitKind::SidePin);
-        }
-
-        // 4. Minimalist Action Bar
-        float wsX = sideW;
-        float wsW = W - sideW;
-        float barY = titleH + 6.0f;
-        float barH = 34.0f;
-        float bx = wsX + 12.0f;
-
-        auto drawCmd = [&](HitKind k, const wchar_t* ic, const wchar_t* txt, bool primary = false, bool danger = false, float gapAfter = 4.0f) {
-            float tw = txt[0] ? MeasureTextW(primary ? fmtSmallBold.Get() : fmtSmall.Get(), txt) : 0;
-            float bw = (ic[0] ? 22.0f : 0) + (tw > 0 ? tw + (ic[0] ? 16.0f : 18.0f) : 12.0f);
-            RectF r = { bx, barY + 2, bw, 28 };
-            bool h = isHov(k);
-            if (primary) FillRect(t, r, h ? pal.accentHover : pal.accent, 6.0f);
-            else if (h) FillRect(t, r, danger ? pal.dangerTint : pal.hover, 6.0f);
-
-            D2D1_COLOR_F icCol = primary ? pal.onAccent : (h && danger ? pal.danger : pal.sub);
-            D2D1_COLOR_F txCol = primary ? pal.onAccent : (h && danger ? pal.danger : pal.ink);
-            if (ic[0] && txt[0]) {
-                DrawTxt(t, ic, { r.x + 8, r.y, 16, r.h }, fmtIcon.Get(), icCol, DWRITE_TEXT_ALIGNMENT_CENTER);
-                DrawTxt(t, txt, { r.x + 28, r.y, r.w - 34, r.h }, primary ? fmtSmallBold.Get() : fmtSmall.Get(), txCol);
-            } else if (ic[0]) {
-                DrawTxt(t, ic, r, fmtIcon.Get(), icCol, DWRITE_TEXT_ALIGNMENT_CENTER);
-            }
-            AddHit(r, k);
-            bx += bw + gapAfter;
-        };
-
-        drawCmd(HitKind::CmdNew, L"\uE8F4", L"新建", true, false, 10.0f);
-        drawCmd(HitKind::CmdCut, L"\uE8C6", L"剪切");
-        drawCmd(HitKind::CmdCopy, L"\uE8C8", L"复制");
-        drawCmd(HitKind::CmdPaste, L"\uE77F", L"粘贴", false, false, 10.0f);
-        drawCmd(HitKind::CmdRename, L"\uE8AC", L"重命名");
-        drawCmd(HitKind::CmdDelete, L"\uE74D", L"删除", false, true);
-
-        // Right-aligned Explore + Preview toggle
-        float rbx = W - 12.0f;
-        {
-            RectF pr = { rbx - 68.0f, barY + 2, 68.0f, 28 };
-            bool h = isHov(HitKind::CmdPreview);
-            if (showPreview) FillRect(t, pr, pal.tint, 6.0f);
-            else if (h) FillRect(t, pr, pal.hover, 6.0f);
-            DrawTxt(t, L"\uE890", { pr.x + 9, pr.y, 16, pr.h }, fmtIcon.Get(), showPreview ? pal.accent : pal.sub, DWRITE_TEXT_ALIGNMENT_CENTER);
-            DrawTxt(t, L"预览", { pr.x + 29, pr.y, 34, pr.h }, fmtSmall.Get(), showPreview ? pal.accent : pal.sub);
-            AddHit(pr, HitKind::CmdPreview);
-            rbx -= 74.0f;
-
-            RectF er = { rbx - 30.0f, barY + 2, 30.0f, 28 };
-            if (isHov(HitKind::CmdExplore)) FillRect(t, er, pal.hover, 6.0f);
-            DrawTxt(t, L"\uE838", er, fmtIcon.Get(), pal.sub, DWRITE_TEXT_ALIGNMENT_CENTER);
-            AddHit(er, HitKind::CmdExplore);
-        }
-
-        // 5. Stage (Panes + Optional Inspector)
-        float stageX = wsX + 8.0f;
-        float stageY = barY + barH + 2.0f;
-        float stageW = wsW - 16.0f;
-        float stageH = statusY - stageY - 8.0f;
-
-        float inspW = showPreview ? std::clamp(W * 0.25f, 272.0f, 400.0f) : 0.0f;
-        areaRect = { stageX, stageY, stageW - (showPreview ? inspW + 8.0f : 0.0f), stageH };
-
         if (layoutCount == 1) {
             panes[0].bounds = areaRect;
-            RenderPane(t, 0, isHov, isHovS);
-        } else if (layoutCount == 2) {
-            float gap = 8.0f;
-            float w0 = std::clamp((areaRect.w - gap) * splitV, 260.0f, areaRect.w - gap - 260.0f);
-            panes[0].bounds = { areaRect.x, areaRect.y, w0, areaRect.h };
-            panes[1].bounds = { areaRect.x + w0 + gap, areaRect.y, areaRect.w - gap - w0, areaRect.h };
-            AddHit({ areaRect.x + w0, areaRect.y, gap, areaRect.h }, HitKind::SplitterV);
-            RenderPane(t, 0, isHov, isHovS);
-            RenderPane(t, 1, isHov, isHovS);
+            RenderPane(t, 0, isHov);
         } else {
-            float gap = 8.0f;
-            float w0 = std::clamp((areaRect.w - gap) * splitV, 240.0f, areaRect.w - gap - 240.0f);
-            float h0 = std::clamp((areaRect.h - gap) * splitH, 175.0f, areaRect.h - gap - 175.0f);
-            panes[0].bounds = { areaRect.x, areaRect.y, w0, h0 };
-            panes[1].bounds = { areaRect.x + w0 + gap, areaRect.y, areaRect.w - gap - w0, h0 };
-            panes[2].bounds = { areaRect.x, areaRect.y + h0 + gap, w0, areaRect.h - gap - h0 };
-            panes[3].bounds = { areaRect.x + w0 + gap, areaRect.y + h0 + gap, areaRect.w - gap - w0, areaRect.h - gap - h0 };
-            AddHit({ areaRect.x + w0, areaRect.y, gap, areaRect.h }, HitKind::SplitterV);
-            AddHit({ areaRect.x, areaRect.y + h0, areaRect.w, gap }, HitKind::SplitterH);
-            for (int i = 0; i < 4; ++i) RenderPane(t, i, isHov, isHovS);
+            constexpr float gap = 8;
+            const float w0 = std::round(split(areaRect.w - gap, splitV, 260));
+            const float h0 = layoutCount == 4 ? std::round(split(areaRect.h - gap, splitH, 216)) : areaRect.h;
+            const float sx = areaRect.x + w0;
+            const float sy = areaRect.y + h0;
+            panes[0].bounds = {areaRect.x, areaRect.y, w0, h0};
+            panes[1].bounds = {sx + gap, areaRect.y, areaRect.w - gap - w0, h0};
+            auto divider = [&](RectF r, HitKind kind, bool moving) {
+                bool hot = moving || isHov(kind);
+                auto c = hot ? WithAlpha(pal.accent, moving ? 0.58f : 0.32f) : pal.line;
+                if (kind == HitKind::SplitterV)
+                    DrawLine(t, r.x + 3.5f, r.y, r.x + 3.5f, r.bottom(), c, hot ? 2.f : 1.f);
+                else DrawLine(t, r.x, r.y + 3.5f, r.right(), r.y + 3.5f, c, hot ? 2.f : 1.f);
+                AddHit(r, kind);
+            };
+            divider({sx, areaRect.y, gap, areaRect.h}, HitKind::SplitterV, draggingSplitV);
+            if (layoutCount == 4) {
+                panes[2].bounds = {areaRect.x, sy + gap, w0, areaRect.h - gap - h0};
+                panes[3].bounds = {sx + gap, sy + gap, areaRect.w - gap - w0, areaRect.h - gap - h0};
+                divider({areaRect.x, sy, areaRect.w, gap}, HitKind::SplitterH, draggingSplitH);
+            }
+            for (int i = 0; i < layoutCount; ++i) RenderPane(t, i, isHov);
         }
+        if (showPreview) RenderInspector(t, {areaRect.right(), stageY, inspW, stageH}, isHov);
 
-        if (showPreview) {
-            RectF inspR = { areaRect.right() + 8.0f, stageY, inspW, stageH };
-            RenderInspector(t, inspR, isHov);
+        if (!minimized) thumbs.SetVisible(missing);
+
+        if (keyboardMode && GetFocus() == hwnd) {
+            auto focus = std::find_if(hits.begin(), hits.end(), [&](const auto& h) { return IsFocused(h); });
+            if (focus != hits.end()) {
+                auto r = focus->rect;
+                if (r.w > 3 && r.h > 3)
+                    StrokeRect(t, {r.x + 1, r.y + 1, r.w - 2, r.h - 2}, pal.accent, 5, 2);
+            } else keyFocus.reset();
         }
 
         // Re-sync hoverIdx cleanly
@@ -1078,197 +1492,218 @@ public:
         }
     }
 
-    template<typename F1, typename F2>
-    void RenderPane(ID2D1RenderTarget* t, int idx, F1&& isHov, F2&& isHovS) {
+    template<typename Hover>
+    void RenderFilter(ID2D1RenderTarget* t, int idx, Hover& hover) {
+        const auto& p = panes[idx];
+        const auto& tab = p.tab();
+        const auto r = p.filterBoxRect;
+        const bool editing = hEdit && editPane == idx && editIsFilter;
+        const bool filtered = !tab.query.empty();
+        const float radius = r.h * 0.4f;
+        FillRect(t, {r.x, r.y + 2, r.w, r.h}, Hex(0, dark ? 0.14f : 0.035f), radius);
+        FillRect(t, r, pal.card, radius);
+        StrokeRect(t, r, editing ? pal.accent : hover(HitKind::PaneFilterBox, idx)
+                       ? WithAlpha(pal.muted, 0.62f) : pal.lineStrong, radius, editing ? 1.5f : 1.f);
+        DrawIcon(t, Icon::Search, {r.x + 10, r.y, 18, r.h}, editing || filtered ? pal.accent : pal.muted, 18);
+
+        if (!editing) {
+            float right = r.right() - (filtered ? 36 : 14);
+            const float start = r.x + FilterInset;
+            if (!tab.loading || !tab.view.empty()) {
+                std::wstring info = tab.selected.empty()
+                    ? std::to_wstring(tab.view.size()) + L" 项"
+                    : L"已选 " + std::to_wstring(tab.selected.size()) + L" / " + std::to_wstring(tab.view.size());
+                float countW = std::ceil(MeasureTextW(fmtMicro.Get(), info)) + 2;
+                if (right - start - countW < 65 && !tab.selected.empty()) {
+                    info = L"已选 " + std::to_wstring(tab.selected.size());
+                    countW = std::ceil(MeasureTextW(fmtMicro.Get(), info)) + 2;
+                }
+                if (right - start - countW >= 48) {
+                    DrawTxt(t, info, {right - countW, r.y, countW, r.h},
+                            fmtMicro.Get(), pal.muted, DWRITE_TEXT_ALIGNMENT_TRAILING);
+                    right -= countW + 12;
+                }
+            }
+            DrawTxt(t, filtered ? tab.query : (right - start < 78 ? L"筛选" : L"筛选文件"),
+                    {start, r.y, right - start, r.h}, fmtSmall.Get(), filtered ? pal.ink : pal.muted);
+            AddHit({r.x, r.y, r.w - (filtered ? 32 : 0), r.h}, HitKind::PaneFilterBox, idx);
+        }
+        if (filtered) {
+            RectF clear{r.right() - 32, r.y + (r.h - 26) / 2, 26, 26};
+            IconButton(t, clear, HitKind::PaneFilterClear, Icon::Close, hover(HitKind::PaneFilterClear, idx), idx, false, 15);
+        }
+    }
+
+    template<typename F1>
+    void RenderPane(ID2D1RenderTarget* t, int idx, F1&& isHov) {
         auto& p = panes[idx];
         auto& tab = p.tab();
         bool isAct = (idx == activePane);
         RectF r = p.bounds;
 
-        // Outer clean card
-        FillRect(t, r, pal.card, 10.0f);
-        StrokeRect(t, r, isAct ? pal.lineStrong : pal.line, 10.0f, 1.0f);
-
-        // Tab Row
-        float y = r.y + 8.0f;
-        float rightX = r.right() - 10.0f;
-        auto drawSmallIconBtn = [&](HitKind k, const wchar_t* ic, bool on = false) {
-            rightX -= 26.0f;
-            RectF br = { rightX, y, 26, 26 };
-            if (on) FillRect(t, br, pal.surface, 6.0f);
-            else if (isHov(k, idx)) FillRect(t, br, pal.hover, 6.0f);
-            DrawTxt(t, ic, br, fmtIcon.Get(), on ? pal.ink : pal.muted, DWRITE_TEXT_ALIGNMENT_CENTER);
-            AddHit(br, k, idx);
-            rightX -= 2.0f;
+        const bool compact = r.h < 380;
+        const bool narrow = r.w < 365;
+        const float pad = narrow ? 8.f : 14.f;
+        const float buttonW = narrow ? 26.f : 30.f;
+        const float buttonH = compact ? 28.f : 32.f;
+        float y = r.y + (compact ? 4 : 10);
+        float tx = r.x + pad;
+        const float viewX = r.right() - pad - 2 * buttonW;
+        const bool multiple = p.tabs.size() > 1;
+        auto tabWidth = [&](int i) {
+            const bool current = i == p.currentTab;
+            const auto label = ShortName(p.tabs[i].path);
+            float width = std::min(multiple ? 130.f : 290.f,
+                MeasureTextW(current ? fmtBodyBold.Get() : fmtBody.Get(), label));
+            return std::ceil(width) + (current ? 38 : 16) + (multiple ? 24 : 0);
         };
-        drawSmallIconBtn(HitKind::PaneNewTab, L"\uE710");
-        drawSmallIconBtn(HitKind::PaneViewTile, L"\uE80A", p.tiles);
-        drawSmallIconBtn(HitKind::PaneViewList, L"\uE8FD", !p.tiles);
-
-        float tx = r.x + 10.0f;
-        float maxTabsRight = rightX - 6.0f;
-        for (int i = 0; i < (int)p.tabs.size(); ++i) {
-            bool cur = (i == p.currentTab);
-            std::wstring label = ShortName(p.tabs[i].path);
-            float lw = std::min(125.0f, MeasureTextW(cur ? fmtSmallBold.Get() : fmtSmall.Get(), label));
-            bool showClose = p.tabs.size() > 1;
-            float tw = (cur ? 22.0f : 12.0f) + lw + (showClose ? 24.0f : 10.0f);
-            if (tx + tw > maxTabsRight) tw = std::max(44.0f, maxTabsRight - tx);
-            if (tw < 44.0f) break;
-            RectF tr = { tx, y, tw, 26 };
-            if (cur) FillRect(t, tr, pal.surface, 6.0f);
-            else if (isHov(HitKind::PaneTab, idx, i)) FillRect(t, tr, pal.hover, 6.0f);
-            float textX = tr.x + 9.0f;
-            if (cur) {
-                auto dotCol = isAct ? pal.accent : pal.lineStrong;
-                if (!isAct) dotCol.a = 0.55f;
-                FillRect(t, { tr.x + 8.0f, tr.y + 10.0f, 6.0f, 6.0f }, dotCol, 3.0f);
-                textX = tr.x + 20.0f;
-            }
-            float textW = std::max(10.0f, tr.w - (textX - tr.x) - (showClose ? 22.0f : 8.0f));
-            DrawTxt(t, label, { textX, tr.y, textW, tr.h }, cur ? fmtSmallBold.Get() : fmtSmall.Get(), cur ? pal.ink : pal.sub);
-            AddHit(tr, HitKind::PaneTab, idx, i);
-            if (showClose) {
-                RectF cr = { tr.right() - 20.0f, tr.y + 4, 16, 18 };
-                if (isHov(HitKind::PaneTabClose, idx, i)) FillRect(t, cr, pal.hover, 4.0f);
-                DrawTxt(t, L"\uE711", cr, fmtIconSm.Get(), pal.muted, DWRITE_TEXT_ALIGNMENT_CENTER);
-                AddHit(cr, HitKind::PaneTabClose, idx, i);
-            }
-            tx += tw + 4.0f;
+        const float controlsX = viewX - 6 - buttonW;
+        float naturalWidth = 0;
+        for (int i = 0; i < (int)p.tabs.size() && tx + naturalWidth <= controlsX; ++i)
+            naturalWidth += tabWidth(i) + 4;
+        const bool overflow = multiple && tx + naturalWidth > controlsX;
+        const float maxTabsRight = controlsX - (overflow ? buttonW : 0);
+        int firstTab = 0;
+        if (overflow) {
+            firstTab = p.currentTab;
+            float left = maxTabsRight - tx - tabWidth(firstTab);
+            while (firstTab > 0 && left >= tabWidth(firstTab - 1) + 4)
+                left -= tabWidth(--firstTab) + 4;
         }
-
-        // Nav + Breadcrumb Bar
-        y += 32.0f;
-        float nx = r.x + 10.0f;
-        auto drawNav = [&](HitKind k, const wchar_t* ic, bool enabled) {
-            RectF nr = { nx, y, 26, 28 };
-            if (enabled && isHov(k, idx)) FillRect(t, nr, pal.hover, 6.0f);
-            auto col = pal.sub;
-            if (!enabled) col.a = 0.3f;
-            DrawTxt(t, ic, nr, fmtIcon.Get(), col, DWRITE_TEXT_ALIGNMENT_CENTER);
-            if (enabled) AddHit(nr, k, idx);
-            nx += 26.0f;
+        for (int i = firstTab; i < (int)p.tabs.size(); ++i) {
+            const bool cur = i == p.currentTab;
+            const auto label = ShortName(p.tabs[i].path);
+            const float tw = std::min(tabWidth(i), maxTabsRight - tx);
+            if (tw < (multiple ? 52 : 38)) break;
+            const RectF tr{tx, y, tw, buttonH};
+            const bool active = cur && isAct;
+            if (active && (layoutCount > 1 || multiple)) FillRect(t, tr, pal.tint, 9);
+            else if ((cur && multiple) || isHov(HitKind::PaneTab, idx, i)) FillRect(t, tr, pal.hover, 9);
+            float textX = tx + 8;
+            if (cur && tw >= (multiple ? 68 : 48)) {
+                const auto icon = p.tabs[i].path.size() == 3 ? Icon::Drive : Icon::Folder;
+                DrawIcon(t, icon, {textX, y, 18, tr.h}, active ? pal.accent : pal.muted, 18, 1.75f,
+                         active && icon == Icon::Folder ? 0.85f : 0);
+                textX += 23;
+            }
+            const float endX = tr.right() - (multiple ? 26 : 7);
+            DrawTxt(t, label, {textX, y, endX - textX, tr.h}, cur ? fmtBodyBold.Get() : fmtBody.Get(),
+                    active ? pal.accent : cur ? pal.ink : pal.sub);
+            AddHit({tr.x, tr.y, tr.w - (multiple ? 25 : 0), tr.h}, HitKind::PaneTab, idx, i);
+            if (multiple) {
+                RectF close{tr.right() - 25, y + (tr.h - 22) * 0.5f, 22, 22};
+                if (isHov(HitKind::PaneTabClose, idx, i)) FillRect(t, close, pal.hover, 6);
+                DrawIcon(t, Icon::Close, close, pal.sub, 14, 2);
+                AddHit(close, HitKind::PaneTabClose, idx, i);
+            }
+            tx += tw + 4;
+            if (i >= p.currentTab && tx + 52 > maxTabsRight) break;
+        }
+        auto tool = [&](float x, HitKind kind, Icon icon, bool on = false) {
+            IconButton(t, {x, y, buttonW, buttonH}, kind, icon, isHov(kind, idx), idx, on, 18);
         };
-        drawNav(HitKind::PaneBack, L"\uE72B", !tab.back.empty());
-        drawNav(HitKind::PaneFwd, L"\uE72A", !tab.forward.empty());
-        drawNav(HitKind::PaneUp, L"\uE74A", !ParentPath(tab.path).empty());
-        nx += 6.0f;
+        tx = std::min(tx, maxTabsRight);
+        tool(tx, HitKind::PaneNewTab, Icon::Plus);
+        if (overflow) tool(tx + buttonW, HitKind::PaneTabsMenu, Icon::Down);
+        tool(viewX, HitKind::PaneViewList, Icon::List, !p.tiles);
+        tool(viewX + buttonW, HitKind::PaneViewTile, Icon::Grid, p.tiles);
 
-        RectF refR = { r.right() - 36.0f, y, 26, 28 };
-        if (isHov(HitKind::PaneRefresh, idx)) FillRect(t, refR, pal.hover, 6.0f);
-        DrawTxt(t, L"\uE72C", refR, fmtIcon.Get(), pal.sub, DWRITE_TEXT_ALIGNMENT_CENTER);
-        AddHit(refR, HitKind::PaneRefresh, idx);
-
-        p.pathBoxRect = { nx, y, std::max(40.0f, refR.x - 6.0f - nx), 28 };
-        bool editingPath = (hEdit && editPane == idx && !editIsFilter);
-        FillRect(t, p.pathBoxRect, editingPath ? pal.card : pal.surface, 7.0f);
-        if (editingPath) StrokeRect(t, p.pathBoxRect, pal.accent, 7.0f);
-        else if (isHov(HitKind::PaneCrumbBlank, idx)) StrokeRect(t, p.pathBoxRect, pal.line, 7.0f);
-
-        if (!editingPath) {
+        y += buttonH + (compact ? 2 : 5);
+        float nx = r.x + pad;
+        tool(nx, HitKind::PaneBack, Icon::Back);
+        tool(nx + buttonW, HitKind::PaneFwd, Icon::Forward);
+        tool(nx + 2 * buttonW, HitKind::PaneUp, Icon::Up);
+        const float refreshX = r.right() - pad - buttonW;
+        nx += 3 * buttonW + (narrow ? 2 : 6);
+        p.pathBoxRect = {nx, y, refreshX - nx - (narrow ? 2 : 6), buttonH};
+        const bool editingPath = hEdit && editPane == idx && !editIsFilter;
+        if (editingPath) StrokeRect(t, p.pathBoxRect, pal.accent, 8);
+        else {
+            FillRect(t, p.pathBoxRect, isHov(HitKind::PaneCrumbBlank, idx) ? pal.hover : pal.surface, 8);
             RenderBreadcrumbs(t, idx, p.pathBoxRect, isHov);
         }
+        tool(refreshX, HitKind::PaneRefresh, Icon::Refresh);
 
-        // Footer
-        float footerH = 38.0f;
-        RectF footR = { r.x, r.bottom() - footerH, r.w, footerH };
-        DrawLine(t, r.x + 1, footR.y + 0.5f, r.right() - 1, footR.y + 0.5f, pal.line);
+        const float footerH = compact ? 44.f : 64.f;
+        const float bodyY = y + buttonH + (compact ? 1 : 5);
+        const RectF bodyR{r.x, bodyY, r.w, std::max(1.f, r.bottom() - footerH - bodyY)};
+        const float fieldH = compact ? 32.f : 40.f;
+        p.filterBoxRect = {r.x + pad, bodyR.bottom() + (compact ? 4 : 8), r.w - 2 * pad, fieldH};
 
-        std::wstring infoStr = tab.selected.empty()
-            ? (std::to_wstring(tab.view.size()) + L" 项")
-            : (L"已选 " + std::to_wstring(tab.selected.size()) + L" / " + std::to_wstring(tab.view.size()));
-        DrawTxt(t, infoStr, { footR.x + 12, footR.y, footR.w - 170, footR.h }, fmtSmall.Get(), pal.muted);
-
-        float fw = std::min(152.0f, std::max(90.0f, footR.w * 0.38f));
-        p.filterBoxRect = { footR.right() - fw - 10.0f, footR.y + 6.0f, fw, 26.0f };
-        bool editingFilter = (hEdit && editPane == idx && editIsFilter);
-        FillRect(t, p.filterBoxRect, editingFilter ? pal.card : pal.surface, 7.0f);
-        if (editingFilter) StrokeRect(t, p.filterBoxRect, pal.accent, 7.0f);
-        DrawTxt(t, L"\uE721", { p.filterBoxRect.x + 6, p.filterBoxRect.y, 16, p.filterBoxRect.h }, fmtIconSm.Get(), pal.muted, DWRITE_TEXT_ALIGNMENT_CENTER);
-        if (!editingFilter) {
-            DrawTxt(t, tab.query.empty() ? L"筛选" : tab.query,
-                    { p.filterBoxRect.x + 24, p.filterBoxRect.y, p.filterBoxRect.w - 30, p.filterBoxRect.h },
-                    fmtSmall.Get(), tab.query.empty() ? pal.muted : pal.ink);
-            AddHit(p.filterBoxRect, HitKind::PaneFilterBox, idx);
-        }
-
-        // Body (List or Gallery)
-        float bodyY = y + 36.0f;
-        float bodyH = std::max(10.0f, footR.y - bodyY);
-        RectF bodyR = { r.x + 1.0f, bodyY, r.w - 2.0f, bodyH };
-
+        auto emptyState = [&] {
+            std::wstring msg = tab.loading ? L"读取中…" : !tab.errorMsg.empty() ? tab.errorMsg :
+                               tab.query.empty() ? L"此文件夹为空" : L"没有匹配的文件";
+            DrawTxt(t, msg, p.listRect.inset(14, 0), fmtBody.Get(), pal.muted, DWRITE_TEXT_ALIGNMENT_CENTER);
+        };
         if (!p.tiles) {
-            // Column headers
-            float hdrH = 30.0f;
-            bool showMod = bodyR.w >= 390.0f;
-            float sizeW = 84.0f;
-            float modW = showMod ? 138.0f : 0.0f;
-            float nameW = std::max(80.0f, bodyR.w - sizeW - modW - 28.0f);
-
-            RectF hName = { bodyR.x + 12, bodyR.y, nameW, hdrH };
-            RectF hMod  = { hName.right(), bodyR.y, modW, hdrH };
-            RectF hSize = { hMod.right(), bodyR.y, sizeW, hdrH };
-            auto colTxt = [&](const wchar_t* title, int col) {
-                std::wstring s = title;
-                if (tab.sortCol == col) s += tab.sortDesc ? L"  ↓" : L"  ↑";
-                return s;
+            const float hdrH = compact ? 26.f : 34.f;
+            const float sizeW = std::ceil(textSize * 5.4f);
+            const float dateWidth = std::ceil(textSize * 9.1f) + 10;
+            const bool showMod = bodyR.w >= dateWidth + sizeW + 196;
+            const float modW = showMod ? dateWidth : 0;
+            const float edge = pad + 8;
+            const float nameW = bodyR.w - sizeW - modW - edge * 2;
+            const RectF hName{bodyR.x + edge, bodyR.y, nameW, hdrH};
+            const RectF hMod{hName.right(), bodyR.y, modW, hdrH};
+            const RectF hSize{hMod.right(), bodyR.y, sizeW, hdrH};
+            auto column = [&](RectF box, const wchar_t* label, int col) {
+                std::wstring title = label;
+                if (tab.sort.column == col) title += tab.sort.descending ? L"  ↓" : L"  ↑";
+                DrawTxt(t, title, box, fmtMicro.Get(), isHov(HitKind::PaneSortCol, idx, col) ? pal.ink : pal.muted,
+                        col == 2 ? DWRITE_TEXT_ALIGNMENT_TRAILING : DWRITE_TEXT_ALIGNMENT_LEADING);
+                AddHit(box, HitKind::PaneSortCol, idx, col);
             };
-            DrawTxt(t, colTxt(L"名称", 0), hName, fmtSmall.Get(), isHov(HitKind::PaneSortCol, idx, 0) ? pal.ink : pal.muted);
-            AddHit(hName, HitKind::PaneSortCol, idx, 0);
-            if (showMod) {
-                DrawTxt(t, colTxt(L"修改时间", 1), hMod, fmtSmall.Get(), isHov(HitKind::PaneSortCol, idx, 1) ? pal.ink : pal.muted);
-                AddHit(hMod, HitKind::PaneSortCol, idx, 1);
-            }
-            DrawTxt(t, colTxt(L"大小", 2), hSize, fmtSmall.Get(), isHov(HitKind::PaneSortCol, idx, 2) ? pal.ink : pal.muted, DWRITE_TEXT_ALIGNMENT_TRAILING);
-            AddHit(hSize, HitKind::PaneSortCol, idx, 2);
-            DrawLine(t, bodyR.x, bodyR.y + hdrH - 0.5f, bodyR.right(), bodyR.y + hdrH - 0.5f, pal.line);
-
-            p.listRect = { bodyR.x, bodyR.y + hdrH, bodyR.w, std::max(1.0f, bodyR.h - hdrH) };
-            float rh = RowHeight();
-            p.contentHeight = (float)tab.view.size() * rh + 8.0f;
-            ClampScroll(idx);
+            column(hName, L"名称", 0);
+            if (showMod) column(hMod, L"修改时间", 1);
+            column(hSize, L"大小", 2);
+            DrawLine(t, bodyR.x + pad, bodyR.y + hdrH - 0.5f, bodyR.right() - pad, bodyR.y + hdrH - 0.5f, pal.line);
+            LayoutRows(idx, {bodyR.x, bodyR.y + hdrH, bodyR.w, std::max(1.f, bodyR.h - hdrH)});
+            const float rh = p.renderedRowHeight;
 
             t->PushAxisAlignedClip(p.listRect.d2d(), D2D1_ANTIALIAS_MODE_ALIASED);
             if (tab.view.empty()) {
-                std::wstring msg = !tab.errorMsg.empty() ? tab.errorMsg : (tab.query.empty() ? L"此文件夹为空" : L"没有匹配的文件");
-                DrawTxt(t, msg, { p.listRect.x + 20, p.listRect.y + 36, p.listRect.w - 40, 30 }, fmtBody.Get(), pal.muted, DWRITE_TEXT_ALIGNMENT_CENTER);
+                emptyState();
             } else {
                 int first = std::max(0, (int)(tab.scrollY / rh));
                 int last = std::min((int)tab.view.size(), (int)std::ceil((tab.scrollY + p.listRect.h) / rh) + 1);
                 for (int i = first; i < last; ++i) {
                     const auto& e = tab.view[i];
                     float ry = p.listRect.y + 4.0f + i * rh - tab.scrollY;
-                    RectF rowR = { p.listRect.x + 5.0f, ry + 1.0f, p.listRect.w - 18.0f, rh - 2.0f };
-                    bool sel = tab.selected.count(i) > 0;
-                    if (sel) FillRect(t, rowR, pal.tint, 6.0f);
-                    else if (isHov(HitKind::PaneItem, idx, i)) FillRect(t, rowR, pal.hover, 6.0f);
+                    RectF rowR{p.listRect.x + pad - 2, ry + 1, p.listRect.w - pad * 2 + 4, rh - 2};
+                    if (rowR.y >= p.listRect.bottom() || rowR.bottom() <= p.listRect.y) continue;
+                    const bool sel = tab.IsSelected(i);
+                    if (sel) {
+                        FillRect(t, rowR, pal.tint, 9);
+                        FillRect(t, {rowR.x + 2, rowR.y + 8, 3, rowR.h - 16}, pal.accent, 1.5f);
+                    } else if (isHov(HitKind::PaneItem, idx, i)) FillRect(t, rowR, pal.hover, 9);
 
-                    if (e.folder) DrawFolderIcon(t, rowR.x + 18.0f, rowR.y + rowR.h * 0.5f, 1.0f);
-                    else DrawTxt(t, e.glyph, { rowR.x + 8.0f, rowR.y, 20.0f, rowR.h }, fmtIcon.Get(), pal.sub, DWRITE_TEXT_ALIGNMENT_CENTER);
+                    DrawEntryIcon(t, e, {hName.x, rowR.y, 20, rowR.h}, 19);
+                    DrawTxt(t, e.name, {hName.x + 29, rowR.y, nameW - 36, rowR.h},
+                            fmtBody.Get(), pal.ink);
+                    auto detail = sel ? pal.sub : pal.muted;
+                    if (showMod) DrawTxt(t, e.ModifiedText(), {hMod.x, rowR.y, modW - 8, rowR.h},
+                                         fmtSmall.Get(), detail);
+                    if (!e.folder) DrawTxt(t, e.SizeText(), {hSize.x, rowR.y, sizeW, rowR.h},
+                                           fmtSmall.Get(), detail, DWRITE_TEXT_ALIGNMENT_TRAILING);
 
-                    DrawTxt(t, e.name, { rowR.x + 34.0f, rowR.y, std::max(30.0f, nameW - 28.0f), rowR.h }, fmtBody.Get(), pal.ink);
-                    if (showMod) DrawTxt(t, e.modStr, { hMod.x, rowR.y, modW - 8.0f, rowR.h }, fmtSmall.Get(), pal.muted);
-                    DrawTxt(t, e.sizeStr, { hSize.x, rowR.y, sizeW - 4.0f, rowR.h }, fmtSmall.Get(), pal.muted, DWRITE_TEXT_ALIGNMENT_TRAILING);
-
+                    if (p.contentHeight > p.listRect.h + 1)
+                        rowR.w = std::min(rowR.w, p.listRect.right() - 13 - rowR.x);
                     AddHit(rowR, HitKind::PaneItem, idx, i);
                 }
             }
             t->PopAxisAlignedClip();
         } else {
             // Gallery / Tile View
-            p.listRect = bodyR;
-            float tileH = 144.0f;
-            float usableW = std::max(120.0f, p.listRect.w - 22.0f);
-            int cols = std::max(1, (int)(usableW / 132.0f));
+            LayoutRows(idx, bodyR);
+            const float tileH = p.renderedRowHeight;
+            const float usableW = std::max(120.0f, p.listRect.w - 22.0f);
+            const int cols = p.renderedColumns;
             float tileW = usableW / cols;
             int rows = ((int)tab.view.size() + cols - 1) / cols;
-            p.contentHeight = rows * tileH + 10.0f;
-            ClampScroll(idx);
 
             t->PushAxisAlignedClip(p.listRect.d2d(), D2D1_ANTIALIAS_MODE_ALIASED);
             if (tab.view.empty()) {
-                std::wstring msg = !tab.errorMsg.empty() ? tab.errorMsg : (tab.query.empty() ? L"此文件夹为空" : L"没有匹配的文件");
-                DrawTxt(t, msg, { p.listRect.x + 20, p.listRect.y + 36, p.listRect.w - 40, 30 }, fmtBody.Get(), pal.muted, DWRITE_TEXT_ALIGNMENT_CENTER);
+                emptyState();
             } else {
                 int firstRow = std::max(0, (int)(tab.scrollY / tileH));
                 int lastRow = std::min(rows, (int)std::ceil((tab.scrollY + p.listRect.h) / tileH) + 1);
@@ -1280,29 +1715,33 @@ public:
                         RectF cell = { p.listRect.x + 6.0f + cIdx * tileW + 4.0f,
                                        p.listRect.y + 6.0f + rIdx * tileH - tab.scrollY + 4.0f,
                                        tileW - 8.0f, tileH - 8.0f };
-                        bool sel = tab.selected.count(i) > 0;
-                        if (sel) { FillRect(t, cell, pal.tint, 10.0f); StrokeRect(t, cell, pal.accent, 10.0f); }
+                        if (cell.y + 1 >= p.listRect.bottom() || cell.bottom() - 1 <= p.listRect.y) continue;
+                        bool sel = tab.IsSelected(i);
+                        if (sel) FillRect(t, cell, pal.tint, 11);
                         else if (isHov(HitKind::PaneItem, idx, i)) FillRect(t, cell, pal.hover, 10.0f);
 
                         RectF thumbBox = { cell.x + 6.0f, cell.y + 6.0f, cell.w - 12.0f, cell.h - 36.0f };
                         FillRect(t, thumbBox, pal.surface, 8.0f);
 
-                        ID2D1Bitmap* bmp = nullptr;
-                        bool isVid = !e.folder && IsVideoExt(e.ext);
-                        if (!e.folder && (IsImageExt(e.ext) || isVid)) {
-                            bmp = GetOrUploadBitmap(t, e.path, isVid);
-                        }
-                        if (bmp) {
-                            DrawRoundedBitmap(t, bmp, thumbBox.inset(4, 4), 6.0f);
-                        } else if (e.folder) {
-                            DrawFolderIcon(t, thumbBox.x + thumbBox.w * 0.5f, thumbBox.y + thumbBox.h * 0.5f, 2.0f);
-                        } else {
-                            DrawTxt(t, e.glyph, thumbBox, fmtIconLg.Get(), pal.sub, DWRITE_TEXT_ALIGNMENT_CENTER);
+                        // The label or margin of a clipped tile can still be visible even
+                        // when its thumbnail is entirely outside the viewport.
+                        const RectF artwork = thumbBox.inset(4, 4);
+                        const bool isVid = e.kind == FileKind::Video;
+                        if (artwork.y < p.listRect.bottom() && artwork.bottom() > p.listRect.y) {
+                            ID2D1Bitmap* bmp = (e.kind == FileKind::Image || isVid)
+                                ? GetOrUploadBitmap(t, tab, e, isVid) : nullptr;
+                            if (bmp) DrawRoundedBitmap(t, bmp, artwork, 6.f);
+                            else DrawEntryIcon(t, e, thumbBox, std::min(40.f, thumbBox.h - 6));
                         }
                         if (isVid) {
-                            RectF mb = { thumbBox.x + 6, thumbBox.bottom() - 22, 22, 18 };
-                            FillRect(t, mb, Hex(0x000000, 0.7f), 5.0f);
-                            DrawTxt(t, L"\uE768", mb, fmtIconSm.Get(), Hex(0xFFFFFF), DWRITE_TEXT_ALIGNMENT_CENTER);
+                            RectF badge{thumbBox.x + 5, thumbBox.bottom() - 24, 20, 20};
+                            FillRect(t, badge, Hex(0x121212, 0.68f), 10);
+                            DrawIcon(t, Icon::Play, badge, Hex(0xFFFFFF), 12, 1.5f, 1);
+                        }
+                        if (sel) {
+                            RectF check{thumbBox.right() - 23, thumbBox.y + 5, 18, 18};
+                            FillRect(t, check, pal.accent, 9);
+                            DrawIcon(t, Icon::Check, check, pal.onAccent, 13, 2.6f);
                         }
                         DrawTxt(t, e.name, { cell.x + 6, thumbBox.bottom() + 4, cell.w - 12, 24 }, fmtSmall.Get(), pal.ink, DWRITE_TEXT_ALIGNMENT_CENTER);
                         AddHit(cell, HitKind::PaneItem, idx, i);
@@ -1312,13 +1751,15 @@ public:
             t->PopAxisAlignedClip();
         }
 
+        RenderFilter(t, idx, isHov);
+
         // Minimal Slim Vertical Scrollbar
         p.scrollTrack = {};
         p.scrollThumb = {};
         if (p.contentHeight > p.listRect.h + 1.0f) {
             p.scrollTrack = { p.listRect.right() - 9.0f, p.listRect.y + 4.0f, 6.0f, std::max(20.0f, p.listRect.h - 8.0f) };
             float ratio = p.listRect.h / p.contentHeight;
-            float th = std::max(28.0f, p.scrollTrack.h * ratio);
+            float th = std::min(p.scrollTrack.h, std::max(28.0f, p.scrollTrack.h * ratio));
             float maxS = p.contentHeight - p.listRect.h;
             float ty = p.scrollTrack.y + (p.scrollTrack.h - th) * (tab.scrollY / maxS);
             p.scrollThumb = { p.scrollTrack.x, ty, 5.0f, th };
@@ -1382,7 +1823,7 @@ public:
             bool last = (i + 1 == shown.size());
             if (i > startIdx) {
                 auto sc = pal.muted; sc.a = 0.6f;
-                DrawTxt(t, L"/", { cx, box.y, 10, box.h }, fmtSmall.Get(), sc, DWRITE_TEXT_ALIGNMENT_CENTER);
+                DrawIcon(t, Icon::Chevron, {cx, box.y, 10, box.h}, sc, 12, 2);
                 cx += 10.0f;
             }
             float w = std::min(widths[i], std::max(24.0f, box.right() - 4.0f - cx));
@@ -1398,19 +1839,15 @@ public:
 
     template<typename F1>
     void RenderInspector(ID2D1RenderTarget* t, RectF r, F1&& isHov) {
-        FillRect(t, r, pal.card, 10.0f);
-        StrokeRect(t, r, pal.line, 10.0f);
+        DrawLine(t, r.x + 0.5f, r.y, r.x + 0.5f, r.bottom(), pal.line);
+        DrawTxt(t, hasPreviewEntry ? previewEntry.name : L"预览",
+                {r.x + 18, r.y, r.w - 66, 52}, fmtBodyBold.Get(), pal.ink);
+        IconButton(t, {r.right() - 44, r.y + 11, 30, 30}, HitKind::PreviewClose, Icon::Close,
+                   isHov(HitKind::PreviewClose), 0, false, 16);
 
-        // Header
-        DrawTxt(t, L"预览", { r.x + 14, r.y + 10, r.w - 48, 24 }, fmtSmallBold.Get(), pal.sub);
-        RectF closeR = { r.right() - 36, r.y + 10, 24, 24 };
-        if (isHov(HitKind::PreviewClose)) FillRect(t, closeR, pal.hover, 6.0f);
-        DrawTxt(t, L"\uE711", closeR, fmtIconSm.Get(), pal.muted, DWRITE_TEXT_ALIGNMENT_CENTER);
-        AddHit(closeR, HitKind::PreviewClose);
-
-        float metaH = hasPreviewEntry ? 68.0f : 0.0f;
-        previewStageRect = { r.x + 14, r.y + 42, r.w - 28, std::max(40.0f, r.h - 56.0f - metaH) };
-        FillRect(t, previewStageRect, pal.surface, 8.0f);
+        float metaH = hasPreviewEntry ? 52.0f : 0.0f;
+        previewStageRect = {r.x + 16, r.y + 52, r.w - 32, std::max(40.f, r.h - 72 - metaH)};
+        FillRect(t, previewStageRect, pal.surface, 12);
 
         auto& tab = panes[activePane].tab();
         if (!hasPreviewEntry) {
@@ -1421,16 +1858,19 @@ public:
 
         // Content inside preview stage
         if (previewEntry.folder) {
-            DrawFolderIcon(t, previewStageRect.x + previewStageRect.w * 0.5f, previewStageRect.y + previewStageRect.h * 0.5f, 3.0f);
+            DrawEntryIcon(t, previewEntry, previewStageRect, 70);
         } else if (IsImageExt(previewEntry.ext) || IsVideoExt(previewEntry.ext)) {
             if (previewLoading) {
                 DrawTxt(t, L"读取中…", previewStageRect, fmtSmall.Get(), pal.muted, DWRITE_TEXT_ALIGNMENT_CENTER);
             } else if (previewFailed) {
                 DrawTxt(t, L"无法读取预览", previewStageRect, fmtSmall.Get(), pal.muted, DWRITE_TEXT_ALIGNMENT_CENTER);
             } else {
-                if (!previewBitmap && previewPixels.width > 0) {
+                if (!previewBitmap && !previewPixels.bgra.empty()) {
                     D2D1_BITMAP_PROPERTIES props = D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
-                    t->CreateBitmap(D2D1::SizeU(previewPixels.width, previewPixels.height), previewPixels.bgra.data(), previewPixels.width * 4, props, &previewBitmap);
+                    if (SUCCEEDED(t->CreateBitmap(D2D1::SizeU(previewPixels.width, previewPixels.height),
+                        previewPixels.bgra.data(), previewPixels.width * 4, props, &previewBitmap))) {
+                        std::vector<uint8_t>().swap(previewPixels.bgra);
+                    }
                 }
                 if (previewBitmap) {
                     RectF imgBox = { previewStageRect.x + 10, previewStageRect.y + 10, previewStageRect.w - 20, previewStageRect.h - 44 };
@@ -1451,54 +1891,89 @@ public:
                     float cy = previewStageRect.bottom() - 30.0f;
                     float cx = previewStageRect.x + previewStageRect.w * 0.5f;
                     RectF zOut = { cx - 54, cy, 26, 24 }, zMid = { cx - 24, cy, 48, 24 }, zIn = { cx + 28, cy, 26, 24 };
-                    if (isHov(HitKind::PreviewZoomOut)) FillRect(t, zOut, pal.hover, 5.0f);
-                    if (isHov(HitKind::PreviewZoomReset)) FillRect(t, zMid, pal.hover, 5.0f);
-                    if (isHov(HitKind::PreviewZoomIn)) FillRect(t, zIn, pal.hover, 5.0f);
-                    DrawTxt(t, L"\uE738", zOut, fmtIconSm.Get(), pal.muted, DWRITE_TEXT_ALIGNMENT_CENTER);
+                    IconButton(t, zOut, HitKind::PreviewZoomOut, Icon::Minus, isHov(HitKind::PreviewZoomOut), 0, false, 16);
+                    if (isHov(HitKind::PreviewZoomReset)) FillRect(t, zMid, pal.hover, 5);
                     wchar_t zbuf[16];
                     if (previewZoom <= 1.01f) wcscpy_s(zbuf, L"适应");
                     else swprintf_s(zbuf, L"%.0f×", previewZoom);
                     DrawTxt(t, zbuf, zMid, fmtSmall.Get(), pal.sub, DWRITE_TEXT_ALIGNMENT_CENTER);
-                    DrawTxt(t, L"\uE710", zIn, fmtIconSm.Get(), pal.muted, DWRITE_TEXT_ALIGNMENT_CENTER);
-                    AddHit(zOut, HitKind::PreviewZoomOut);
                     AddHit(zMid, HitKind::PreviewZoomReset);
-                    AddHit(zIn, HitKind::PreviewZoomIn);
+                    IconButton(t, zIn, HitKind::PreviewZoomIn, Icon::Plus, isHov(HitKind::PreviewZoomIn), 0, false, 16);
                 }
             }
         } else if (IsTextExt(previewEntry.ext)) {
             RectF tr = previewStageRect.inset(10, 10);
-            t->PushAxisAlignedClip(tr.d2d(), D2D1_ANTIALIAS_MODE_ALIASED);
-            SetColor(pal.ink);
-            t->DrawTextW(previewText.c_str(), (UINT32)previewText.size(), fmtMono.Get(),
-                         D2D1::RectF(tr.x, tr.y - previewTextScroll, tr.right(), tr.bottom() + 4000.0f), brush.Get());
-            t->PopAxisAlignedClip();
+            if (previewLoading) {
+                DrawTxt(t, L"读取中…", tr, fmtSmall.Get(), pal.muted, DWRITE_TEXT_ALIGNMENT_CENTER);
+            } else if (previewFailed) {
+                DrawTxt(t, L"无法读取预览", tr, fmtSmall.Get(), pal.muted, DWRITE_TEXT_ALIGNMENT_CENTER);
+            } else if (!previewText.empty() && fmtMono) {
+                if (!previewLayout || previewLayout->GetMaxWidth() != tr.w) {
+                    previewLayout.Reset();
+                    previewTextHeight = 0;
+                    // Layout is independent of scrolling, hover and thumbnail paints.
+                    if (SUCCEEDED(dwFactory->CreateTextLayout(previewText.c_str(), (UINT32)previewText.size(),
+                            fmtMono.Get(), tr.w, 1000000.f, &previewLayout))) {
+                        DWRITE_TEXT_METRICS m{};
+                        if (SUCCEEDED(previewLayout->GetMetrics(&m))) previewTextHeight = m.height;
+                    }
+                }
+                if (previewLayout) {
+                    previewTextScroll = std::clamp(previewTextScroll, 0.f, std::max(0.f, previewTextHeight - tr.h));
+                    t->PushAxisAlignedClip(tr.d2d(), D2D1_ANTIALIAS_MODE_ALIASED);
+                    SetColor(pal.ink);
+                    t->DrawTextLayout(D2D1::Point2F(tr.x, tr.y - previewTextScroll), previewLayout.Get(), brush.Get());
+                    t->PopAxisAlignedClip();
+                }
+            }
         } else {
             DrawTxt(t, L"暂不支持此格式预览", previewStageRect, fmtSmall.Get(), pal.muted, DWRITE_TEXT_ALIGNMENT_CENTER);
         }
 
         // Clean minimal metadata footer
         float my = previewStageRect.bottom() + 12.0f;
-        DrawTxt(t, previewEntry.name, { r.x + 14, my, r.w - 28, 20 }, fmtBodyBold.Get(), pal.ink);
         std::wstring type = previewEntry.folder ? L"文件夹" : (previewEntry.ext.empty() ? L"文件" : previewEntry.ext.substr(1));
         for (auto& c : type) c = (wchar_t)towupper(c);
-        std::wstring metaLine = previewEntry.folder ? L"文件夹" : (type + L"  ·  " + previewEntry.sizeStr);
-        if (!previewEntry.folder && previewPixels.origW > 0) {
-            metaLine = type + L"  ·  " + std::to_wstring(previewPixels.origW) + L" × " + std::to_wstring(previewPixels.origH) + L"  ·  " + previewEntry.sizeStr;
+        std::wstring metaLine = previewEntry.folder ? L"文件夹" : (type + L"  ·  " + previewEntry.SizeText());
+        if (IsImageExt(previewEntry.ext) && previewPixels.origW > 0) {
+            metaLine = type + L"  ·  " + std::to_wstring(previewPixels.origW) + L" × " + std::to_wstring(previewPixels.origH) + L"  ·  " + previewEntry.SizeText();
         }
-        DrawTxt(t, metaLine, { r.x + 14, my + 22, r.w - 28, 18 }, fmtSmall.Get(), pal.sub);
-        DrawTxt(t, previewEntry.modStr, { r.x + 14, my + 42, r.w - 28, 18 }, fmtMicro.Get(), pal.muted);
+        DrawTxt(t, metaLine, { r.x + 14, my, r.w - 28, 22 }, fmtSmall.Get(), pal.sub);
+        DrawTxt(t, previewEntry.ModifiedText(), { r.x + 14, my + 22, r.w - 28, 20 }, fmtMicro.Get(), pal.muted);
     }
 
     void Paint() {
-        if (!EnsureRenderTarget()) return;
+        if (minimized || widthDip < 1 || heightDip < 1 || !EnsureRenderTarget()) return;
+        if (motionPending) {
+            KillTimer(hwnd, MOTION_TIMER);
+            motionPending = false;
+        }
+        nextMotionPaint = std::chrono::steady_clock::now() + std::chrono::milliseconds(16);
         rt->BeginDraw();
         Render(rt.Get(), widthDip, heightDip);
         HRESULT hr = rt->EndDraw();
-        if (hr == D2DERR_RECREATE_TARGET) DiscardDeviceResources();
+        if (automation) PublishAccessibility();
+        if (hr == D2DERR_RECREATE_TARGET) {
+            DiscardDeviceResources();
+            hasPreviewEntry = false;
+            UpdatePreview();
+            Invalidate();
+        }
     }
 
     void Invalidate() {
         if (hwnd) InvalidateRect(hwnd, nullptr, FALSE);
+    }
+
+    void InvalidateMotion() {
+        if (minimized) return;
+        using namespace std::chrono;
+        const auto delay = ceil<milliseconds>(nextMotionPaint - steady_clock::now()).count();
+        // Keep the first scroll responsive. Subsequent events only update
+        // geometry until the next frame, without postponing that frame.
+        if (delay > 0 && !motionPending)
+            motionPending = SetTimer(hwnd, MOTION_TIMER, (UINT)delay, nullptr) != 0;
+        if (delay <= 0 || !motionPending) Invalidate();
     }
 
     int HitTestAt(float x, float y) const {
@@ -1515,12 +1990,214 @@ public:
         return -1;
     }
 
-    void HandleClick(const HitZone& h, bool rightBtn, bool ctrl, bool shift) {
+    bool ValidHit(const HitZone& h) const {
+        if (h.kind < HitKind::PaneTab || h.kind > HitKind::PaneScrollbar) return true;
+        if ((unsigned)h.a >= (unsigned)layoutCount) return false;
+        const auto& pane = panes[h.a];
+        if (h.kind == HitKind::PaneItem)
+            return h.revision == pane.revision && (size_t)h.b < pane.tab().view.size();
+        if (h.kind == HitKind::PaneTab || h.kind == HitKind::PaneTabClose)
+            return h.revision == pane.revision && (size_t)h.b < pane.tabs.size();
+        return true;
+    }
+
+    bool IsFocused(const HitZone& h) const {
+        if (keyFocus) return keyFocus->SameTarget(h);
+        return h.kind == HitKind::PaneItem && h.a == activePane &&
+               h.b == panes[h.a].tab().focusIdx && ValidHit(h);
+    }
+
+    void FocusControl(HitZone h) {
+        if (!Enabled(h)) return;
+        keyboardMode = true;
+        if (h.kind == HitKind::PaneItem) {
+            keyFocus.reset();
+            activePane = h.a;
+            panes[h.a].tab().focusIdx = h.b;
+            UpdatePreview();
+        } else keyFocus = std::move(h);
+        ShowTip(-1);
+        SetFocus(hwnd);
+        Invalidate();
+    }
+
+    bool StepSidebar(bool back) {
+        if (!keyFocus || sideRect.empty()) return false;
+        // A drive refresh or pin change can arrive between key events and painting.
+        if (sideGroups[0].count != (int)quickLinks.size() || sideGroups[1].count != (int)pins.size() ||
+            sideGroups[2].count != (int)drives.size()) return false;
+        const int count = sideGroups[0].count + sideGroups[1].count + sideGroups[2].count;
+        int index = keyFocus->b;
+        switch (keyFocus->kind) {
+        case HitKind::SidebarToggle: if (back) return false; index = 0; break;
+        case HitKind::FontDec: if (!back) return false; index = count + 1; break;
+        case HitKind::FontInc:
+            if (!back || Enabled(HitKind::FontDec, activePane)) return false;
+            index = count + 1;
+            break;
+        case HitKind::SideLink: case HitKind::SideDrive: break;
+        default: return false;
+        }
+        index += back ? -1 : 1;
+        if (index < 1 || index > count) return false;
+        int local = index - 1, group = 0;
+        while (group < 2 && local >= sideGroups[group].count) {
+            local -= sideGroups[group].count;
+            ++group;
+        }
+        const auto& metrics = sideGroups[group];
+        const float y = metrics.top + local * metrics.height;
+        sideOffset = std::clamp(sideOffset, std::min(y, y + metrics.height - sideRect.h), y);
+        sideOffset = std::clamp(sideOffset, 0.f, sideLimit);
+        const auto& path = group == 0 ? quickLinks[local].path : group == 1 ? pins[local] : drives[local].root;
+        FocusControl({{}, group == 2 ? HitKind::SideDrive : HitKind::SideLink, group == 1 ? 1 : 0, index, path});
+        return true;
+    }
+
+    void StepFocus(bool back) {
+        if (StepSidebar(back)) return;
+        // A file pane is one Tab stop. Use the arrows to navigate rows.
+        int rows[4]{-1, -1, -1, -1};
+        for (const auto& h : hits) {
+            if (h.kind != HitKind::PaneItem || !ValidHit(h)) continue;
+            if (rows[h.a] < 0 || h.b == panes[h.a].tab().focusIdx) rows[h.a] = h.b;
+        }
+        int current = back ? 0 : -1;
+        const int count = (int)hits.size();
+        for (int i = 0; i < count; ++i)
+            if (IsFocused(hits[i])) { current = i; break; }
+        for (int i = 0; i < count; ++i) {
+            current = (current + (back ? count - 1 : 1)) % count;
+            const auto& h = hits[current];
+            if (!Enabled(h) || h.kind == HitKind::PreviewImage || Name(h).empty()) continue;
+            if (h.kind == HitKind::PaneItem && rows[h.a] != h.b) continue;
+            FocusControl(h);
+            break;
+        }
+    }
+
+    void EnsureAutomation() {
+        if (automation) return;
+        automation.Attach(new Accessible);
+        PublishAccessibility();
+    }
+
+    void PublishAccessibility() {
+        auto frame = std::make_shared<AccessibleFrame>();
+        frame->window = hwnd;
+        if (GetFocus() == hwnd) frame->focus = 0;
+        frame->items.reserve(hits.size());
+        for (size_t i = 0; i < hits.size(); ++i) {
+            auto& h = hits[i];
+            auto name = Name(h);
+            if (name.empty()) continue;
+            // Reuse identity across paints, but never allow a stale file or
+            // tab provider to point at a different target after navigation.
+            if (!h.accessId) {
+                auto reuse = [&](HitZone& prev) { return prev.accessId && h.SameTarget(prev); };
+                if (i < previousHits.size() && reuse(previousHits[i]))
+                    h.accessId = std::exchange(previousHits[i].accessId, 0);
+                else {
+                    auto it = std::find_if(previousHits.begin(), previousHits.end(), reuse);
+                    if (it != previousHits.end()) h.accessId = std::exchange(it->accessId, 0);
+                    else h.accessId = ++nextAccessId;
+                }
+            }
+            AccessibleItem item;
+            item.id = h.accessId;
+            item.bounds = Pixels(h.rect);
+            item.name = std::move(name);
+            item.shortcut = Shortcut(h.kind);
+            item.enabled = Enabled(h);
+            if (h.kind >= HitKind::PaneTab && h.kind <= HitKind::PaneScrollbar && layoutCount > 1)
+                item.status = L"窗格 " + std::to_wstring(h.a + 1) + L" ";
+            if (h.kind == HitKind::PaneItem) {
+                const auto& tab = panes[h.a].tab();
+                const auto& file = tab.view[h.b];
+                item.type = UIA_ListItemControlTypeId;
+                item.selected = tab.IsSelected(h.b);
+                item.status += file.folder ? L"文件夹" : file.SizeText();
+            } else if (h.kind == HitKind::PaneSortCol) {
+                const auto& sort = panes[h.a].tab().sort;
+                item.type = UIA_HeaderItemControlTypeId;
+                if (sort.column == h.b) item.status += sort.descending ? L"降序" : L"升序";
+            } else if (h.kind == HitKind::PreviewImage) {
+                item.type = UIA_ImageControlTypeId;
+                item.enabled = false;
+            } else if ((h.kind == HitKind::LayoutBtn && h.a == layoutCount) ||
+                       (h.kind == HitKind::ThemeDot && h.a == themeIdx) ||
+                       (h.kind == HitKind::PaneTab && panes[h.a].currentTab == h.b) ||
+                       (h.kind == HitKind::PaneViewTile && panes[h.a].tiles) ||
+                       (h.kind == HitKind::PaneViewList && !panes[h.a].tiles)) {
+                item.status += L"已选中";
+            } else if ((h.kind == HitKind::SideLink || h.kind == HitKind::SideDrive) &&
+                       EqualsICase(h.str, panes[activePane].tab().path)) {
+                item.status += L"当前位置";
+            } else if (h.kind == HitKind::PaneFilterBox) item.status += panes[h.a].tab().query;
+            else if (h.kind == HitKind::PaneCrumbBlank) item.status += panes[h.a].tab().path;
+            if (frame->focus == 0 && IsFocused(h)) frame->focus = item.id;
+            frame->items.push_back(std::move(item));
+        }
+        if (hEdit && editPane >= 0) {
+            const auto& pane = panes[editPane];
+            AccessibleItem edit;
+            edit.id = editAccessId;
+            edit.host = hEdit;
+            edit.type = UIA_EditControlTypeId;
+            edit.bounds = Pixels(editIsFilter ? pane.filterBoxRect : pane.pathBoxRect);
+            edit.name = editIsFilter ? L"筛选当前文件夹" : L"文件夹路径";
+            if (GetFocus() == hEdit) frame->focus = edit.id;
+            frame->items.push_back(std::move(edit));
+        }
+        previousHits.clear();
+        automation->Publish(std::move(frame));
+    }
+
+    void HandleAccess(int id, AccessAction action) {
+        if (!id) {
+            if (action == AccessAction::Focus) SetFocus(hwnd);
+            return;
+        }
+        if (id == editAccessId && hEdit) {
+            if (action == AccessAction::Focus) SetFocus(hEdit);
+            return;
+        }
+        auto it = std::find_if(hits.begin(), hits.end(), [=](const auto& h) { return h.accessId == id; });
+        if (it == hits.end() || !Enabled(*it)) return;
+        HitZone h = *it;
+        if (action == AccessAction::Focus) { FocusControl(h); return; }
+        if (h.kind != HitKind::PaneItem) {
+            if (action == AccessAction::Invoke) HandleClick(h, false, false, false);
+            return;
+        }
+        auto& tab = panes[h.a].tab();
+        activePane = h.a;
+        keyFocus.reset();
+        keyboardMode = true;
+        if (action == AccessAction::Select || action == AccessAction::Invoke) tab.Select(h.b);
+        else if (action == AccessAction::Add) {
+            if (!tab.IsSelected(h.b)) tab.Select(h.b, true);
+        } else if (action == AccessAction::Remove) {
+            if (tab.IsSelected(h.b)) tab.Select(h.b, true);
+        } else return;
+        UpdatePreview();
+        Invalidate();
+        if (action == AccessAction::Invoke) ActionOpen(h.a);
+    }
+
+    void HandleClick(HitZone h, bool rightBtn, bool ctrl, bool shift) {
+        if (!Enabled(h)) return;
+        ShowTip(-1);
+        if (h.kind >= HitKind::PaneTab && h.kind <= HitKind::PaneScrollbar && activePane != h.a) {
+            activePane = h.a;
+            UpdatePreview();
+            Invalidate();
+        }
         if (rightBtn) {
             if (h.kind == HitKind::PaneItem) {
                 activePane = h.a;
                 auto& t = panes[h.a].tab();
-                if (!t.selected.count(h.b)) { t.selected.clear(); t.selected.insert(h.b); t.anchorIdx = t.focusIdx = h.b; }
+                if (!t.IsSelected(h.b)) t.Select(h.b);
                 UpdatePreview();
                 Invalidate();
                 ShowContextMenu(h.a);
@@ -1536,6 +2213,7 @@ public:
         case HitKind::WinMax: ShowWindow(hwnd, IsZoomed(hwnd) ? SW_RESTORE : SW_MAXIMIZE); break;
         case HitKind::WinClose: PostMessageW(hwnd, WM_CLOSE, 0, 0); break;
         case HitKind::LayoutBtn: SetLayout(h.a); break;
+        case HitKind::SidebarToggle: ToggleSidebar(); break;
         case HitKind::FontDec: SetTextSize(textSize - 1); break;
         case HitKind::FontInc: SetTextSize(textSize + 1); break;
         case HitKind::ThemeDot: SetTheme(dark, h.a); break;
@@ -1562,9 +2240,25 @@ public:
 
         case HitKind::PaneTab:
             activePane = h.a;
-            panes[h.a].currentTab = h.b;
-            ReloadPane(h.a);
+            SwitchTab(h.a, h.b);
             break;
+        case HitKind::PaneTabsMenu: {
+            HMENU menu = CreatePopupMenu();
+            auto& p = panes[h.a];
+            for (int i = 0; i < (int)p.tabs.size(); ++i) {
+                std::wstring path = p.tabs[i].path;
+                for (size_t j = 0; (j = path.find(L'&', j)) != std::wstring::npos; j += 2)
+                    path.insert(j, 1, L'&');
+                AppendMenuW(menu, MF_STRING | (i == p.currentTab ? MF_CHECKED : 0), i + 1, path.c_str());
+            }
+            RECT rc = Pixels(h.rect);
+            POINT pt{rc.left, rc.bottom};
+            ClientToScreen(hwnd, &pt);
+            int target = TrackPopupMenu(menu, TPM_RETURNCMD, pt.x, pt.y, 0, hwnd, nullptr);
+            DestroyMenu(menu);
+            if (target > 0) SwitchTab(h.a, target - 1);
+            break;
+        }
         case HitKind::PaneTabClose:
             activePane = h.a;
             CloseTab(h.a, h.b);
@@ -1575,18 +2269,16 @@ public:
             break;
         case HitKind::PaneViewList:
             activePane = h.a;
-            panes[h.a].tiles = false;
-            Invalidate();
+            SetTiles(h.a, false);
             break;
         case HitKind::PaneViewTile:
             activePane = h.a;
-            panes[h.a].tiles = true;
-            Invalidate();
+            SetTiles(h.a, true);
             break;
         case HitKind::PaneBack: activePane = h.a; TravelPane(h.a, false); break;
         case HitKind::PaneFwd: activePane = h.a; TravelPane(h.a, true); break;
         case HitKind::PaneUp: activePane = h.a; UpPane(h.a); break;
-        case HitKind::PaneRefresh: activePane = h.a; ReloadPane(h.a); break;
+        case HitKind::PaneRefresh: activePane = h.a; thumbs.RetryFailures(); ReloadPane(h.a); break;
         case HitKind::PaneCrumb:
             activePane = h.a;
             if (h.str.empty()) OpenInlineEdit(h.a, false);
@@ -1600,32 +2292,22 @@ public:
             activePane = h.a;
             OpenInlineEdit(h.a, true);
             break;
+        case HitKind::PaneFilterClear:
+            FilterChanged(h.a, L"", true);
+            Invalidate();
+            break;
         case HitKind::PaneSortCol: {
             activePane = h.a;
             auto& t = panes[h.a].tab();
-            t.sortDesc = (t.sortCol == h.b) ? !t.sortDesc : false;
-            t.sortCol = h.b;
-            ApplyPaneFilterSort(h.a, false);
+            t.sort = {h.b, t.sort.column == h.b && !t.sort.descending};
+            ApplyPaneFilterSort(h.a);
             Invalidate();
             break;
         }
         case HitKind::PaneItem: {
             activePane = h.a;
             auto& t = panes[h.a].tab();
-            if (shift && t.anchorIdx >= 0) {
-                t.selected.clear();
-                int lo = std::min(t.anchorIdx, h.b), hi = std::max(t.anchorIdx, h.b);
-                for (int i = lo; i <= hi; ++i) t.selected.insert(i);
-            } else if (ctrl) {
-                if (t.selected.count(h.b)) t.selected.erase(h.b);
-                else t.selected.insert(h.b);
-                t.anchorIdx = h.b;
-            } else {
-                t.selected.clear();
-                t.selected.insert(h.b);
-                t.anchorIdx = h.b;
-            }
-            t.focusIdx = h.b;
+            t.Select(h.b, ctrl, shift);
             UpdatePreview();
             Invalidate();
             break;
@@ -1639,9 +2321,10 @@ public:
         }
     }
 
-    void ShowContextMenu(int paneIdx) {
+    void ShowContextMenu(int paneIdx, bool keyboard = false) {
         HMENU m = CreatePopupMenu();
         const Entry* e = PrimarySelection(paneIdx);
+        const auto revision = panes[paneIdx].revision;
         AppendMenuW(m, MF_STRING | (e ? 0 : MF_GRAYED), 1, L"打开");
         AppendMenuW(m, MF_STRING | (e && e->folder ? 0 : MF_GRAYED), 2, L"在新标签页打开");
         AppendMenuW(m, MF_STRING, 3, L"预览");
@@ -1649,22 +2332,30 @@ public:
         bool hasSel = !panes[paneIdx].tab().selected.empty();
         AppendMenuW(m, MF_STRING | (hasSel ? 0 : MF_GRAYED), 4, L"剪切");
         AppendMenuW(m, MF_STRING | (hasSel ? 0 : MF_GRAYED), 5, L"复制");
-        AppendMenuW(m, MF_STRING, 6, L"粘贴");
+        AppendMenuW(m, MF_STRING | (Enabled(HitKind::CmdPaste, paneIdx) ? 0 : MF_GRAYED), 6, L"粘贴");
         AppendMenuW(m, MF_STRING | (hasSel ? 0 : MF_GRAYED), 7, L"复制路径");
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(m, MF_STRING, 8, L"新建文件夹");
+        AppendMenuW(m, MF_STRING | (Enabled(HitKind::CmdNew, paneIdx) ? 0 : MF_GRAYED), 8, L"新建文件夹");
         AppendMenuW(m, MF_STRING | (e ? 0 : MF_GRAYED), 9, L"重命名");
         AppendMenuW(m, MF_STRING | (hasSel ? 0 : MF_GRAYED), 10, L"删除");
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(m, MF_STRING, 11, L"在资源管理器中打开");
 
         POINT pt{};
-        GetCursorPos(&pt);
+        if (keyboard) {
+            RectF anchor = panes[paneIdx].listRect;
+            for (const auto& hit : hits)
+                if (hit.kind == HitKind::PaneItem && IsFocused(hit)) { anchor = hit.rect; break; }
+            auto bounds = Pixels(anchor);
+            pt = {bounds.left + 16, std::min(bounds.top + 24, bounds.bottom)};
+            ClientToScreen(hwnd, &pt);
+        } else GetCursorPos(&pt);
         int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, nullptr);
         DestroyMenu(m);
+        if (revision != panes[paneIdx].revision) return;
         switch (cmd) {
         case 1: ActionOpen(paneIdx); break;
-        case 2: if (e && e->folder) NewTab(paneIdx, e->path); break;
+        case 2: if (e && e->folder) NewTab(paneIdx, panes[paneIdx].tab().PathFor(*e)); break;
         case 3: showPreview = true; UpdatePreview(); Invalidate(); break;
         case 4: ActionCopy(paneIdx, true); break;
         case 5: ActionCopy(paneIdx, false); break;
@@ -1689,10 +2380,41 @@ public:
         auto& p = panes[activePane];
         auto& t = p.tab();
 
+        if (!ctrl && !alt && (vk == VK_APPS || (shift && vk == VK_F10))) {
+            if (!keyFocus) ShowContextMenu(activePane, true);
+            return;
+        }
+        if (!ctrl && !alt && vk == VK_TAB) { StepFocus(shift); return; }
+        if (!ctrl && !alt && keyFocus && (vk == VK_UP || vk == VK_DOWN) &&
+            (keyFocus->kind == HitKind::SideLink || keyFocus->kind == HitKind::SideDrive)) {
+            StepSidebar(vk == VK_UP);
+            return;
+        }
+        if (!ctrl && !alt && vk == VK_F6) {
+            activePane = (activePane + (shift ? layoutCount - 1 : 1)) % layoutCount;
+            auto& tab = panes[activePane].tab();
+            keyFocus.reset();
+            keyboardMode = true;
+            if (tab.focusIdx < 0 && !tab.view.empty()) tab.focusIdx = 0;
+            RevealFocus(activePane);
+            UpdatePreview();
+            Invalidate();
+            return;
+        }
+        if (keyFocus && !ctrl && !alt) {
+            if (vk == VK_SPACE || vk == VK_RETURN) {
+                auto hit = std::find_if(hits.begin(), hits.end(), [&](const auto& h) { return IsFocused(h); });
+                if (hit != hits.end()) HandleClick(*hit, false, false, false);
+                return;
+            }
+            if (vk == VK_ESCAPE) { keyFocus.reset(); Invalidate(); return; }
+            if (vk == VK_DELETE || vk == VK_F2) return;
+        }
         if (ctrl && !shift && !alt) {
             switch (vk) {
-            case '1': p.tiles = false; Invalidate(); return;
-            case '2': p.tiles = true; Invalidate(); return;
+            case 'B': ToggleSidebar(); return;
+            case '1': SetTiles(activePane, false); return;
+            case '2': SetTiles(activePane, true); return;
             case 'T': NewTab(activePane, t.path); return;
             case 'W': CloseTab(activePane, p.currentTab); return;
             case 'L': OpenInlineEdit(activePane, false); return;
@@ -1701,13 +2423,15 @@ public:
             case 'X': ActionCopy(activePane, true); return;
             case 'V': ActionPaste(activePane); return;
             case 'A':
-                t.selected.clear();
-                for (int i = 0; i < (int)t.view.size(); ++i) t.selected.insert(i);
+                t.selected.All(t.view);
                 UpdatePreview(); Invalidate(); return;
             case VK_TAB:
-                p.currentTab = (p.currentTab + 1) % (int)p.tabs.size();
-                ReloadPane(activePane); return;
+                SwitchTab(activePane, (p.currentTab + 1) % (int)p.tabs.size()); return;
             }
+        }
+        if (ctrl && shift && vk == VK_TAB) {
+            SwitchTab(activePane, (p.currentTab + (int)p.tabs.size() - 1) % (int)p.tabs.size());
+            return;
         }
         if (ctrl && shift && vk == 'N') { ActionNewFolder(activePane); return; }
         if (alt && vk == 'P') { showPreview = !showPreview; UpdatePreview(); Invalidate(); return; }
@@ -1715,25 +2439,41 @@ public:
         if (alt && vk == VK_RIGHT) { TravelPane(activePane, true); return; }
         if (!ctrl && !alt) {
             switch (vk) {
-            case VK_SPACE: showPreview = !showPreview; UpdatePreview(); Invalidate(); return;
+            case VK_SPACE:
+                if (keyboardMode && t.selected.empty() && t.focusIdx >= 0) t.Select(t.focusIdx);
+                showPreview = !showPreview; UpdatePreview(); Invalidate(); return;
             case VK_ESCAPE: if (showPreview) { showPreview = false; UpdatePreview(); Invalidate(); } return;
-            case VK_RETURN: ActionOpen(activePane); return;
+            case VK_RETURN:
+                if (keyboardMode && t.focusIdx >= 0 && !t.IsSelected(t.focusIdx)) t.Select(t.focusIdx);
+                ActionOpen(activePane); return;
             case VK_BACK: UpPane(activePane); return;
             case VK_F2: ActionRename(activePane); return;
             case VK_DELETE: ActionDelete(activePane); return;
-            case VK_F5: ReloadPane(activePane); return;
-            case VK_DOWN:
-            case VK_UP: {
+            case VK_F5: thumbs.RetryFailures(); ReloadPane(activePane); return;
+            case VK_HOME: case VK_END:
+            case VK_PRIOR: case VK_NEXT:
+            case VK_LEFT: case VK_RIGHT:
+            case VK_DOWN: case VK_UP: {
                 if (t.view.empty()) return;
-                int cur = (t.focusIdx >= 0) ? t.focusIdx : (t.selected.empty() ? -1 : *t.selected.begin());
-                int nxt = std::clamp(cur + (vk == VK_DOWN ? 1 : -1), 0, (int)t.view.size() - 1);
-                t.selected.clear(); t.selected.insert(nxt); t.anchorIdx = t.focusIdx = nxt;
-                float rh = p.tiles ? 144.0f : RowHeight();
-                int cols = p.tiles ? std::max(1, (int)(std::max(120.0f, p.listRect.w - 22.0f) / 132.0f)) : 1;
-                float itemTop = (nxt / cols) * rh;
-                if (itemTop < t.scrollY) t.scrollY = itemTop;
-                else if (itemTop + rh > t.scrollY + p.listRect.h) t.scrollY = itemTop + rh - p.listRect.h;
-                ClampScroll(activePane);
+                keyFocus.reset();
+                keyboardMode = true;
+                const int cols = Columns(p);
+                const int last = (int)t.view.size() - 1;
+                const int page = cols * std::max(1, (int)(p.listRect.h / RowHeight(p)));
+                int next = t.focusIdx;
+                if (vk == VK_HOME) next = 0;
+                else if (vk == VK_END) next = last;
+                else if (next < 0) next = 0;
+                else if (vk == VK_DOWN) next += cols;
+                else if (vk == VK_UP) next -= cols;
+                else if (vk == VK_LEFT) --next;
+                else if (vk == VK_RIGHT) ++next;
+                else if (vk == VK_PRIOR) next -= page;
+                else if (vk == VK_NEXT) next += page;
+                t.Select(std::clamp(next, 0, last), false, shift);
+                float before = t.scrollY;
+                RevealFocus(activePane);
+                if (p.tiles && before != t.scrollY) thumbs.DeferScroll();
                 UpdatePreview(); Invalidate(); return;
             }
             }
@@ -1741,6 +2481,20 @@ public:
     }
 
     // Offscreen PNG snapshot for visual self-verification (--shot <dir>)
+    void WaitForSnapshot() {
+        // Only used for non-interactive captures. The normal UI never polls or waits.
+        const auto until = GetTickCount64() + 8000;
+        while (GetTickCount64() < until) {
+            MSG message{};
+            while (PeekMessageW(&message, hwnd, WM_APP_THUMB_READY, WM_APP_DIRECTORY_READY, PM_REMOVE))
+                DispatchMessageW(&message);
+            bool loading = previewLoading || thumbs.PendingTiles();
+            for (int i = 0; i < layoutCount; ++i) loading |= panes[i].tab().loading;
+            if (!loading) return;
+            Sleep(5);
+        }
+    }
+
     void SavePng(const std::wstring& filePath, int w, int h) {
         ComPtr<IWICBitmap> wicBmp;
         if (FAILED(wicFactory->CreateBitmap(w, h, GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnDemand, &wicBmp))) return;
@@ -1749,13 +2503,31 @@ public:
                                                   D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96.0f, 96.0f);
         if (FAILED(d2dFactory->CreateWicBitmapRenderTarget(wicBmp.Get(), props, &offRt))) return;
         ComPtr<ID2D1SolidColorBrush> oldBrush = brush;
-        thumbBitmaps.clear();
-        previewBitmap.Reset();
+        thumbBitmaps.Clear();
+        imageBrush.Reset();
+        sidebarBrush.Reset();
+        if (previewBitmap) {
+            hasPreviewEntry = false;
+            UpdatePreview();
+        }
         offRt->CreateSolidColorBrush(pal.ink, &brush);
-        offRt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
-        offRt->BeginDraw();
-        Render(offRt.Get(), (float)w, (float)h);
-        offRt->EndDraw();
+        offRt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+        offRt->SetTextRenderingParams(textParams.Get());
+        WaitForSnapshot();
+        for (int frame = 0; frame < 3; ++frame) {
+            offRt->BeginDraw();
+            Render(offRt.Get(), (float)w, (float)h);
+            offRt->EndDraw();
+            if (missing.empty()) break;
+            WaitForSnapshot();
+        }
+        thumbBitmaps.Clear();
+        imageBrush.Reset();
+        sidebarBrush.Reset();
+        if (previewBitmap) {
+            previewBitmap.Reset();
+            hasPreviewEntry = false;
+        }
         brush = oldBrush;
 
         ComPtr<IWICStream> stream;
@@ -1778,36 +2550,63 @@ public:
 
     void CaptureShots(const std::wstring& dir) {
         CreateDirectoryW(dir.c_str(), nullptr);
-        // 1. Light dual-pane
+        std::wstring here(GetCurrentDirectoryW(0, nullptr), L'\0');
+        here.resize(GetCurrentDirectoryW((DWORD)here.size(), here.data()));
         SetTheme(false, 0);
         SetLayout(2);
-        NavigatePane(0, L"D:\\ai_home\\cpp\\FlowDesk", false);
-        NavigatePane(1, L"C:\\", false);
-        if (!panes[0].tab().view.empty()) panes[0].tab().selected.insert(0);
+        NavigatePane(0, here, false);
+        NavigatePane(1, ParentPath(here), false);
+        WaitForSnapshot();
+        if (!panes[0].tab().view.empty()) panes[0].tab().Select(0);
         SavePng(JoinPath(dir, L"cpp_light.png"), 1280, 800);
 
-        // 2. Light single-pane + preview of README.md or Main.cs
         showPreview = true;
         SetLayout(1);
-        for (int i = 0; i < (int)panes[0].tab().view.size(); ++i) {
-            if (EqualsICase(panes[0].tab().view[i].name, L"Main.cs")) {
-                panes[0].tab().selected.clear();
-                panes[0].tab().selected.insert(i);
+        auto& tab = panes[0].tab();
+        for (int i = 0; i < (int)tab.view.size(); ++i) {
+            if (EqualsICase(tab.view[i].name, L"README.md")) {
+                tab.Select(i);
                 break;
             }
         }
         UpdatePreview();
         SavePng(JoinPath(dir, L"cpp_preview.png"), 1280, 800);
 
-        // 3. Dark quad-pane (Pine Emerald)
         showPreview = false;
-        SetTheme(true, 1);
+        SetTheme(true, 0);
         SetLayout(4);
-        NavigatePane(0, L"D:\\ai_home\\cpp\\FlowDesk", false);
-        NavigatePane(1, L"D:\\ai_home\\cpp\\FlowDesk\\cpp-native", false);
-        NavigatePane(2, L"D:\\ai_home\\cpp\\FlowDesk\\installer", false);
-        NavigatePane(3, L"C:\\", false);
+        NavigatePane(3, ParentPath(here), false);
+        NavigatePane(1, ParentPath(here), false);
+        NavigatePane(2, here, false);
+        panes[2].tiles = true;
         SavePng(JoinPath(dir, L"cpp_dark.png"), 1280, 800);
+
+        // Exercise narrow panes, tab overflow and the auto-collapsing sidebar.
+        showPreview = true;
+        SetTheme(false, 1);
+        SetTextSize(18);
+        NewTab(1, here);
+        NewTab(1, ParentPath(here));
+        FilterChanged(0, L".h", true);
+        WaitForSnapshot();
+        if (!panes[0].tab().view.empty()) panes[0].tab().Select(0);
+        UpdatePreview();
+        SavePng(JoinPath(dir, L"cpp_compact.png"), 920, 540);
+
+        SetTextSize(15);
+        SetLayout(1);
+        SetTheme(true, 2);
+        FilterChanged(0, L"", true);
+        WaitForSnapshot();
+        auto& files = panes[0].tab();
+        for (int i = 0; i < (int)files.view.size(); ++i) {
+            if (files.view[i].kind == FileKind::Image) {
+                files.Select(i);
+                break;
+            }
+        }
+        SetTiles(0, true);
+        SavePng(JoinPath(dir, L"cpp_gallery.png"), 1280, 800);
     }
 
     static LRESULT CALLBACK StaticWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -1822,17 +2621,32 @@ public:
 
     LRESULT WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         switch (msg) {
-        case WM_NCCALCSIZE:
-            if (wp == TRUE) {
-                if (IsZoomed(h)) {
-                    auto* p = (NCCALCSIZE_PARAMS*)lp;
-                    int pad = GetSystemMetrics(SM_CXFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER);
-                    p->rgrc[0].left += pad; p->rgrc[0].top += pad;
-                    p->rgrc[0].right -= pad; p->rgrc[0].bottom -= pad;
-                }
-                return 0;
+        case WM_GETOBJECT:
+            if ((LONG)lp == UiaRootObjectId && hwnd == h) {
+                EnsureAutomation();
+                return UiaReturnRawElementProvider(h, wp, lp, automation.Get());
             }
             break;
+        case WM_APP_ACCESS:
+            if (automation && !minimized && IsWindowEnabled(h)) HandleAccess((int)wp, (AccessAction)lp);
+            return 0;
+        case WM_SETFOCUS: case WM_KILLFOCUS:
+            Invalidate();
+            break;
+        case WM_NCCALCSIZE: {
+            // Windows uses a plain RECT during creation and NCCALCSIZE_PARAMS
+            // on subsequent resizes. Both must reserve the same custom chrome.
+            if (IsZoomed(h)) {
+                auto& rect = wp ? reinterpret_cast<NCCALCSIZE_PARAMS*>(lp)->rgrc[0]
+                                : *reinterpret_cast<RECT*>(lp);
+                UINT scale = GetDpiForWindow(h);
+                int border = GetSystemMetricsForDpi(SM_CXPADDEDBORDER, scale);
+                int padX = GetSystemMetricsForDpi(SM_CXFRAME, scale) + border;
+                int padY = GetSystemMetricsForDpi(SM_CYFRAME, scale) + border;
+                InflateRect(&rect, -padX, -padY);
+            }
+            return 0;
+        }
 
         case WM_NCHITTEST: {
             POINT pt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
@@ -1852,7 +2666,7 @@ public:
             }
             POINT cl = pt; ScreenToClient(h, &cl);
             float dx = cl.x * 96.0f / dpi, dy = cl.y * 96.0f / dpi;
-            if (dy < 44.0f && HitTestAt(dx, dy) < 0) return HTCAPTION;
+            if (dy < ToolbarHeight && HitTestAt(dx, dy) < 0) return HTCAPTION;
             return HTCLIENT;
         }
 
@@ -1876,9 +2690,32 @@ public:
             UINT pw = LOWORD(lp), ph = HIWORD(lp);
             widthDip = pw * 96.0f / dpi;
             heightDip = ph * 96.0f / dpi;
-            if (rt && pw > 0 && ph > 0) rt->Resize(D2D1::SizeU(pw, ph));
-            if (wp == SIZE_MINIMIZED) { thumbs.ClearAll(); thumbBitmaps.clear(); }
-            CloseInlineEdit(false);
+            if (wp == SIZE_MINIMIZED) {
+                minimized = true;
+                KillTimer(h, THUMB_TIMER);
+                KillTimer(h, MOTION_TIMER);
+                motionPending = false;
+                thumbs.ClearAll();
+                thumbBitmaps.Clear();
+                imageBrush.Reset();
+                sidebarBrush.Reset();
+                UpdatePreview();
+                // A quick minimize/restore should not reallocate the entire
+                // swap chain twice. Only trim it if the window stays hidden.
+                if (rt) SetTimer(h, TRIM_TIMER, 2500, nullptr);
+            } else {
+                KillTimer(h, TRIM_TIMER);
+                bool restored = std::exchange(minimized, false);
+                const auto size = rt ? rt->GetPixelSize() : D2D1::SizeU();
+                if (rt && pw && ph && (size.width != pw || size.height != ph) &&
+                    FAILED(rt->Resize(D2D1::SizeU(pw, ph)))) {
+                    DiscardDeviceResources();
+                    hasPreviewEntry = false;
+                    restored = true;
+                }
+                if (restored) UpdatePreview();
+            }
+            CloseInlineEdit(editIsFilter, !minimized);
             Invalidate();
             return 0;
         }
@@ -1908,8 +2745,7 @@ public:
                 int len = GetWindowTextLengthW(hEdit);
                 std::wstring q(len, L'\0');
                 GetWindowTextW(hEdit, q.data(), len + 1);
-                panes[editPane].tab().query = q;
-                ApplyPaneFilterSort(editPane, true);
+                FilterChanged(editPane, q, false);
                 Invalidate();
             }
             break;
@@ -1918,13 +2754,13 @@ public:
             float x = GET_X_LPARAM(lp) * 96.0f / dpi;
             float y = GET_Y_LPARAM(lp) * 96.0f / dpi;
             if (draggingSplitV && areaRect.w > 0) {
-                splitV = std::clamp((x - areaRect.x) / areaRect.w, 0.2f, 0.8f);
-                Invalidate();
+                splitV = std::clamp((x - areaRect.x - 4) / (areaRect.w - 8), 0.2f, 0.8f);
+                InvalidateMotion();
                 return 0;
             }
             if (draggingSplitH && areaRect.h > 0) {
-                splitH = std::clamp((y - areaRect.y) / areaRect.h, 0.2f, 0.8f);
-                Invalidate();
+                splitH = std::clamp((y - areaRect.y - 4) / (areaRect.h - 8), 0.2f, 0.8f);
+                InvalidateMotion();
                 return 0;
             }
             if (draggingScroll && dragScrollPane >= 0) {
@@ -1932,17 +2768,27 @@ public:
                 float avail = std::max(1.0f, p.scrollTrack.h - p.scrollThumb.h);
                 float ratio = std::clamp((y - p.scrollTrack.y - dragScrollOffset) / avail, 0.0f, 1.0f);
                 p.tab().scrollY = ratio * std::max(0.0f, p.contentHeight - p.listRect.h);
-                Invalidate();
+                if (p.tiles) thumbs.DeferScroll();
+                InvalidateMotion();
                 return 0;
             }
             int idx = HitTestAt(x, y);
-            if (idx != hoverIdx) { hoverIdx = idx; Invalidate(); }
+            if (idx != hoverIdx || (idx >= 0 && tipText.empty() && !Name(hits[idx]).empty())) {
+                hoverIdx = idx;
+                ShowTip(idx);
+                if (tooltip && !tipText.empty()) {
+                    MSG move{h, msg, wp, lp, (DWORD)GetMessageTime()};
+                    GetCursorPos(&move.pt);
+                    SendMessageW(tooltip, TTM_RELAYEVENT, 0, (LPARAM)&move);
+                }
+                Invalidate();
+            }
             if (idx >= 0) {
                 auto k = hits[idx].kind;
                 if (k == HitKind::SplitterV) SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
                 else if (k == HitKind::SplitterH) SetCursor(LoadCursorW(nullptr, IDC_SIZENS));
                 else if (k == HitKind::PaneCrumbBlank || k == HitKind::PaneFilterBox) SetCursor(LoadCursorW(nullptr, IDC_IBEAM));
-                else SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                else SetCursor(LoadCursorW(nullptr, Enabled(hits[idx]) ? IDC_HAND : IDC_ARROW));
             } else SetCursor(LoadCursorW(nullptr, IDC_ARROW));
             TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, h, 0 };
             TrackMouseEvent(&tme);
@@ -1950,10 +2796,15 @@ public:
         }
 
         case WM_MOUSELEAVE:
-            if (hoverIdx != -1) { hoverIdx = -1; Invalidate(); }
+            if (hoverIdx != -1) { hoverIdx = -1; ShowTip(-1); Invalidate(); }
             return 0;
 
         case WM_LBUTTONDBLCLK: {
+            if (keyFocus || keyboardMode) {
+                keyFocus.reset();
+                keyboardMode = false;
+                Invalidate();
+            }
             if (hEdit) CloseInlineEdit(editIsFilter);
             SetFocus(h);
             float x = GET_X_LPARAM(lp) * 96.0f / dpi;
@@ -1961,13 +2812,14 @@ public:
             int idx = HitTestAt(x, y);
             if (idx >= 0) {
                 const auto& hz = hits[idx];
+                if (!ValidHit(hz)) return 0;
                 if (hz.kind == HitKind::PaneItem) {
                     activePane = hz.a;
                     auto& t = panes[hz.a].tab();
-                    t.selected.clear();
-                    t.selected.insert(hz.b);
-                    t.anchorIdx = t.focusIdx = hz.b;
-                    ActionOpen(hz.a);
+                    t.Select(hz.b);
+                    UpdatePreview();
+                    if (lastClickedPath == t.PathFor(t.view[hz.b])) ActionOpen(hz.a);
+                    Invalidate();
                     return 0;
                 }
                 if (hz.kind == HitKind::PreviewImage) {
@@ -1981,6 +2833,11 @@ public:
         }
 
         case WM_LBUTTONDOWN: {
+            if (keyFocus || keyboardMode) {
+                keyFocus.reset();
+                keyboardMode = false;
+                Invalidate();
+            }
             if (hEdit) CloseInlineEdit(editIsFilter);
             SetFocus(h);
             float x = GET_X_LPARAM(lp) * 96.0f / dpi;
@@ -1988,6 +2845,9 @@ public:
             int idx = HitTestAt(x, y);
             if (idx >= 0) {
                 const auto& hz = hits[idx];
+                if (!ValidHit(hz)) return 0;
+                lastClickedPath = hz.kind == HitKind::PaneItem
+                    ? panes[hz.a].tab().PathFor(panes[hz.a].tab().view[hz.b]) : L"";
                 if (hz.kind == HitKind::SplitterV) { draggingSplitV = true; SetCapture(h); return 0; }
                 if (hz.kind == HitKind::SplitterH) { draggingSplitH = true; SetCapture(h); return 0; }
                 if (hz.kind == HitKind::PaneScrollbar) {
@@ -2016,6 +2876,11 @@ public:
             return 0;
 
         case WM_RBUTTONDOWN: {
+            if (keyFocus || keyboardMode) {
+                keyFocus.reset();
+                keyboardMode = false;
+                Invalidate();
+            }
             if (hEdit) CloseInlineEdit(editIsFilter);
             float x = GET_X_LPARAM(lp) * 96.0f / dpi;
             float y = GET_Y_LPARAM(lp) * 96.0f / dpi;
@@ -2023,7 +2888,7 @@ public:
             if (idx >= 0) HandleClick(hits[idx], true, false, false);
             else {
                 int pi = PaneAt(x, y);
-                if (pi >= 0) { activePane = pi; panes[pi].tab().selected.clear(); Invalidate(); ShowContextMenu(pi); }
+                if (pi >= 0) { activePane = pi; panes[pi].tab().ClearSelection(); UpdatePreview(); Invalidate(); ShowContextMenu(pi); }
             }
             return 0;
         }
@@ -2033,18 +2898,25 @@ public:
             ScreenToClient(h, &pt);
             float x = pt.x * 96.0f / dpi, y = pt.y * 96.0f / dpi;
             int delta = GET_WHEEL_DELTA_WPARAM(wp);
+            ShowTip(-1); hoverIdx = -1;
+            if (sideRect.contains(x, y)) {
+                sideOffset = std::clamp(sideOffset - delta * 0.72f, 0.f, sideLimit);
+                InvalidateMotion();
+                return 0;
+            }
             if (showPreview && previewStageRect.contains(x, y) && hasPreviewEntry && IsTextExt(previewEntry.ext)) {
                 previewTextScroll = std::max(0.0f, previewTextScroll - delta * 0.45f);
-                Invalidate();
+                InvalidateMotion();
                 return 0;
             }
             int pi = PaneAt(x, y);
             if (pi >= 0) {
                 auto& p = panes[pi];
-                float step = p.tiles ? 96.0f : RowHeight() * 2.5f;
+                float step = p.tiles ? std::min(96.f, RowHeight(p)) : RowHeight(p) * 2.5f;
                 p.tab().scrollY -= (delta / 120.0f) * step;
                 ClampScroll(pi);
-                Invalidate();
+                if (p.tiles) thumbs.DeferScroll();
+                InvalidateMotion();
             }
             return 0;
         }
@@ -2054,28 +2926,62 @@ public:
             return 0;
 
         case WM_SYSKEYDOWN:
-            if (!hEdit) HandleKey(wp);
-            return 0;
+            if (!hEdit && (wp == 'P' || wp == VK_LEFT || wp == VK_RIGHT)) {
+                HandleKey(wp);
+                return 0;
+            }
+            break;
 
+        case WM_CLIPBOARDUPDATE:
+            if (!minimized) Invalidate();
+            return 0;
+        case WM_APP_DIRECTORY_READY:
+            DirectoryReady((int)wp);
+            return 0;
         case WM_APP_THUMB_READY:
-            Invalidate();
-            return 0;
-
-        case WM_APP_PREVIEW_READY: {
-            uint64_t seq = (uint64_t)wp;
-            DecodedImage img;
-            bool ok = false;
-            if (seq == previewSeq && thumbs.TakePreview(seq, img, ok)) {
-                previewLoading = false;
-                previewFailed = !ok;
-                previewBitmap.Reset();
-                if (ok) previewPixels = std::move(img);
-                Invalidate();
+            // One notification per batch. Keep progress visible even when the
+            // background threads are completing many small images at once.
+            if (minimized || !SetTimer(h, THUMB_TIMER, 16, nullptr)) {
+                thumbs.Acknowledge();
+                if (!minimized) Invalidate();
             }
             return 0;
-        }
+        case WM_TIMER:
+            if (wp == MOTION_TIMER) {
+                KillTimer(h, MOTION_TIMER);
+                if (std::exchange(motionPending, false) && !minimized) Invalidate();
+            } else if (wp == TRIM_TIMER) {
+                KillTimer(h, TRIM_TIMER);
+                if (minimized && rt && FAILED(rt->Resize(D2D1::SizeU(1, 1)))) DiscardDeviceResources();
+            } else if (wp == THUMB_TIMER) {
+                KillTimer(h, wp);
+                thumbs.Acknowledge();
+                if (!minimized) Invalidate();
+            } else if (wp >= FILTER_TIMER && wp < FILTER_TIMER + 4) {
+                ApplyPaneFilterSort((int)(wp - FILTER_TIMER));
+            }
+            return 0;
+        case WM_APP_PREVIEW_READY:
+            if ((uint64_t)wp == previewSeq) {
+                if (auto result = thumbs.TakePreview(previewSeq)) {
+                    previewLoading = false;
+                    previewFailed = !result->ok;
+                    previewBitmap.Reset();
+                    previewPixels = std::move(result->image);
+                    previewText = std::move(result->text);
+                    Invalidate();
+                }
+            }
+            return 0;
 
         case WM_DESTROY:
+            RemoveClipboardFormatListener(h);
+            if (automation) {
+                automation->Publish(nullptr);
+                UiaDisconnectProvider(automation.Get());
+                UiaReturnRawElementProvider(h, 0, 0, nullptr);
+                automation.Reset();
+            }
             PostQuitMessage(0);
             return 0;
         }
@@ -2085,7 +2991,7 @@ public:
 
 } // namespace
 
-int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int) {
+int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
     std::wstring shotDir;
@@ -2099,8 +3005,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int) {
 
     App app;
     if (!app.Init(hInst, shotDir)) {
+        bool captured = app.hwnd && !shotDir.empty();
         app.Shutdown();
-        return 0;
+        return captured ? 0 : 1;
     }
 
     MSG msg{};

@@ -28,66 +28,56 @@ inline COLORREF ToColorRef(D2D1_COLOR_F c) {
     return RGB((int)(c.r * 255.0f + 0.5f), (int)(c.g * 255.0f + 0.5f), (int)(c.b * 255.0f + 0.5f));
 }
 
+inline D2D1_COLOR_F WithAlpha(D2D1_COLOR_F color, float alpha) {
+    color.a = alpha;
+    return color;
+}
+
+struct Theme {
+    const wchar_t* name;
+    uint32_t light, lightHover, lightSelection, dark, darkHover, darkSelection;
+};
+
+inline constexpr Theme Themes[] = {
+    { L"石墨", 0x242528, 0x404144, 0xE9EAED, 0xF1F1F2, 0xD2D3D5, 0x404145 },
+    { L"海蓝", 0x2867C8, 0x2156A9, 0xE4EEFC, 0x91BCFF, 0xBCD8FF, 0x283F5C },
+    { L"松绿", 0x187364, 0x135D52, 0xDFF2EB, 0x72D4BA, 0xA4EBDA, 0x21463D },
+    { L"紫藤", 0x7651B9, 0x63409F, 0xEFE9FB, 0xC7A5FF, 0xE3CCFF, 0x443458 }
+};
+inline constexpr int ThemeCount = sizeof(Themes) / sizeof(Themes[0]);
+
 struct Palette {
-    D2D1_COLOR_F chrome, base, card, surface;
+    D2D1_COLOR_F sidebarTop, sidebarBottom, card, surface;
     D2D1_COLOR_F ink, sub, muted;
     D2D1_COLOR_F hover, line, lineStrong;
     D2D1_COLOR_F accent, accentHover, onAccent, tint;
-    D2D1_COLOR_F danger, dangerTint;
-    D2D1_COLOR_F folderBack, folderFront;
-    D2D1_COLOR_F themeDots[3];
+    D2D1_COLOR_F danger, dangerTint, folder;
+    D2D1_COLOR_F themeDots[ThemeCount];
 };
 
 inline Palette MakePalette(bool dark, int themeIdx) {
-    int i = std::clamp(themeIdx, 0, 2);
-    const uint32_t accLight[3]  = { 0x2563EB, 0x0D9488, 0x7C3AED };
-    const uint32_t accLightH[3] = { 0x1D4ED8, 0x0F766E, 0x6D28D9 };
-    const uint32_t tintLight[3] = { 0xEEF4FF, 0xEDF8F6, 0xF4F0FF };
-
-    const uint32_t accDark[3]   = { 0x60A5FA, 0x2DD4BF, 0xA78BFA };
-    const uint32_t accDarkH[3]  = { 0x93C5FD, 0x5EEAD4, 0xC4B5FD };
-    const uint32_t tintDark[3]  = { 0x1C2738, 0x162C2B, 0x241F36 };
-
     Palette p{};
-    for (int k = 0; k < 3; ++k) p.themeDots[k] = Hex(dark ? accDark[k] : accLight[k]);
+    const auto& theme = Themes[std::clamp(themeIdx, 0, ThemeCount - 1)];
+    for (int k = 0; k < ThemeCount; ++k)
+        p.themeDots[k] = Hex(dark ? Themes[k].dark : Themes[k].light);
 
-    if (!dark) {
-        p.chrome      = Hex(0xF8F9FA);
-        p.base        = Hex(0xF3F4F6);
-        p.card        = Hex(0xFFFFFF);
-        p.surface     = Hex(0xF3F4F6);
-        p.ink         = Hex(0x111827);
-        p.sub         = Hex(0x6B7280);
-        p.muted       = Hex(0x9CA3AF);
-        p.hover       = Hex(0xECEEF2);
-        p.line        = Hex(0xE5E7EB);
-        p.lineStrong  = Hex(0xD1D5DB);
-        p.accent      = Hex(accLight[i]);
-        p.accentHover = Hex(accLightH[i]);
-        p.onAccent    = Hex(0xFFFFFF);
-        p.tint        = Hex(tintLight[i]);
-        p.danger      = Hex(0xDC2626);
-        p.dangerTint  = Hex(0xFEE2E2);
-    } else {
-        p.chrome      = Hex(0x111215);
-        p.base        = Hex(0x141519);
-        p.card        = Hex(0x1A1C21);
-        p.surface     = Hex(0x202228);
-        p.ink         = Hex(0xF3F4F6);
-        p.sub         = Hex(0x9CA3AF);
-        p.muted       = Hex(0x6B7280);
-        p.hover       = Hex(0x252830);
-        p.line        = Hex(0x262932);
-        p.lineStrong  = Hex(0x373B47);
-        p.accent      = Hex(accDark[i]);
-        p.accentHover = Hex(accDarkH[i]);
-        p.onAccent    = Hex(0x0B0F17);
-        p.tint        = Hex(tintDark[i]);
-        p.danger      = Hex(0xF87171);
-        p.dangerTint  = Hex(0x35191F);
-    }
-    p.folderBack  = Hex(0xD99B26);
-    p.folderFront = Hex(0xF4BE4F);
+    p.sidebarTop    = Hex(dark ? 0x191A1C : 0xEFF2F6);
+    p.sidebarBottom = Hex(dark ? 0x18181A : 0xF4F3F6);
+    p.card          = Hex(dark ? 0x222325 : 0xFFFFFF);
+    p.surface       = Hex(dark ? 0x2C2D30 : 0xF6F7F8);
+    p.ink           = Hex(dark ? 0xF4F4F5 : 0x1D1E21);
+    p.sub           = Hex(dark ? 0xC6C7CB : 0x484B51);
+    p.muted         = Hex(dark ? 0xA6A8AE : 0x656870);
+    p.hover         = Hex(dark ? 0xFFFFFF : 0x151B28, dark ? 0.075f : 0.052f);
+    p.line          = Hex(dark ? 0x37383B : 0xEAEBED);
+    p.lineStrong    = Hex(dark ? 0x48494D : 0xDCDDE1);
+    p.accent        = Hex(dark ? theme.dark : theme.light);
+    p.accentHover   = Hex(dark ? theme.darkHover : theme.lightHover);
+    p.onAccent      = Hex(dark ? 0x141516 : 0xFFFFFF);
+    p.tint          = Hex(dark ? theme.darkSelection : theme.lightSelection);
+    p.danger        = Hex(dark ? 0xFF9093 : 0xC82D38);
+    p.dangerTint    = Hex(dark ? 0x492829 : 0xFDE9E9);
+    p.folder        = themeIdx == 0 ? Hex(dark ? 0xB5BDCA : 0x606D7E) : p.accent;
     return p;
 }
 

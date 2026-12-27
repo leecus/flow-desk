@@ -19,8 +19,10 @@
 #include <condition_variable>
 #include <thread>
 #include <atomic>
-#include <fstream>
+#include <stop_token>
+#include <memory>
 #include <cwctype>
+#include <cmath>
 
 namespace fd {
 
@@ -36,9 +38,9 @@ inline std::wstring ToLower(std::wstring s) {
 
 inline bool ContainsICase(const std::wstring& hay, const std::wstring& needle) {
     if (needle.empty()) return true;
-    auto h = ToLower(hay);
-    auto n = ToLower(needle);
-    return h.find(n) != std::wstring::npos;
+    if (needle.size() > hay.size()) return false;
+    return FindStringOrdinal(FIND_FROMSTART, hay.data(), (int)hay.size(),
+                             needle.data(), (int)needle.size(), TRUE) >= 0;
 }
 
 inline bool EqualsICase(const std::wstring& a, const std::wstring& b) {
@@ -72,8 +74,12 @@ inline std::wstring ParentPath(const std::wstring& path) {
 
 inline std::wstring JoinPath(const std::wstring& a, const std::wstring& b) {
     if (a.empty()) return b;
-    if (a.back() == L'\\' || a.back() == L'/') return a + b;
-    return a + L"\\" + b;
+    std::wstring result;
+    result.reserve(a.size() + b.size() + 1);
+    result += a;
+    if (a.back() != L'\\' && a.back() != L'/') result += L'\\';
+    result += b;
+    return result;
 }
 
 inline std::wstring GetExtLower(const std::wstring& name) {
@@ -124,33 +130,43 @@ inline bool IsTextExt(const std::wstring& ext) {
            ext == L".csproj" || ext == L".gitignore" || ext == L".bat";
 }
 
-inline const wchar_t* GlyphFor(bool folder, const std::wstring& ext) {
-    if (folder) return L"\uE8B7";
-    if (IsImageExt(ext)) return L"\uEB9F";
-    if (IsVideoExt(ext)) return L"\uE714";
-    if (ext == L".mp3" || ext == L".wav" || ext == L".flac" || ext == L".aac" || ext == L".m4a") return L"\uE8D6";
-    if (ext == L".zip" || ext == L".7z" || ext == L".rar" || ext == L".tar" || ext == L".gz") return L"\uF012";
-    if (ext == L".exe" || ext == L".msi") return L"\uECAA";
-    if (ext == L".xlsx" || ext == L".xls" || ext == L".csv") return L"\uE80A";
-    if (ext == L".pptx" || ext == L".ppt") return L"\uE7F4";
+enum class FileKind : uint8_t {
+    Generic, Folder, Document, Image, Video, Music, Archive, Application, Sheet, Presentation, Code
+};
+
+inline FileKind KindFor(bool folder, const std::wstring& ext) {
+    if (folder) return FileKind::Folder;
+    if (IsImageExt(ext)) return FileKind::Image;
+    if (IsVideoExt(ext)) return FileKind::Video;
+    if (ext == L".mp3" || ext == L".wav" || ext == L".flac" || ext == L".aac" || ext == L".m4a") return FileKind::Music;
+    if (ext == L".zip" || ext == L".7z" || ext == L".rar" || ext == L".tar" || ext == L".gz") return FileKind::Archive;
+    if (ext == L".exe" || ext == L".msi") return FileKind::Application;
+    if (ext == L".xlsx" || ext == L".xls" || ext == L".csv") return FileKind::Sheet;
+    if (ext == L".pptx" || ext == L".ppt") return FileKind::Presentation;
     if (ext == L".cs" || ext == L".cpp" || ext == L".c" || ext == L".h" || ext == L".hpp" ||
-        ext == L".js" || ext == L".ts" || ext == L".py" || ext == L".html" || ext == L".json") return L"\uE943";
-    return L"\uE8A5";
+        ext == L".js" || ext == L".ts" || ext == L".py" || ext == L".html" || ext == L".json" ||
+        ext == L".ps1" || ext == L".css" || ext == L".xml") return FileKind::Code;
+    if (ext == L".doc" || ext == L".docx" || ext == L".md" || ext == L".txt" ||
+        ext == L".pdf" || ext == L".rtf") return FileKind::Document;
+    return FileKind::Generic;
 }
 
 struct Entry {
+    // A directory can have hundreds of thousands of children. Keep only
+    // the leaf names and materialize full paths for visible files or actions.
     std::wstring name;
-    std::wstring path;
     std::wstring ext;
     bool folder = false;
+    FileKind kind = FileKind::Generic;
     uint64_t bytes = 0;
     uint64_t modKey = 0;
-    std::wstring sizeStr;
-    std::wstring modStr;
-    const wchar_t* glyph = L"\uE8A5";
+    std::wstring SizeText() const { return folder ? L"—" : FormatSize(bytes); }
+    std::wstring ModifiedText() const {
+        return FormatFileTime(FILETIME{ (DWORD)modKey, (DWORD)(modKey >> 32) });
+    }
 };
 
-inline bool ReadDirectory(const std::wstring& dir, std::vector<Entry>& out, std::wstring& err) {
+inline bool ReadDirectory(const std::wstring& dir, std::vector<Entry>& out, std::wstring& err, std::stop_token cancel = {}) {
     out.clear();
     err.clear();
     std::wstring pattern = JoinPath(dir, L"*");
@@ -162,39 +178,29 @@ inline bool ReadDirectory(const std::wstring& dir, std::vector<Entry>& out, std:
         err = (e == ERROR_ACCESS_DENIED) ? L"没有权限访问此目录" : L"无法读取目录";
         return false;
     }
+    struct CloseFind {
+        HANDLE handle;
+        ~CloseFind() { FindClose(handle); }
+    } closer{ h };
     do {
+        if (cancel.stop_requested()) return false;
         if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
         if (fd.dwFileAttributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) continue;
         Entry e;
         e.name = fd.cFileName;
-        e.path = JoinPath(dir, e.name);
         e.folder = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
         e.ext = e.folder ? L"" : GetExtLower(e.name);
         e.bytes = e.folder ? 0 : (((uint64_t)fd.nFileSizeHigh << 32) | fd.nFileSizeLow);
         e.modKey = (((uint64_t)fd.ftLastWriteTime.dwHighDateTime << 32) | fd.ftLastWriteTime.dwLowDateTime);
-        e.sizeStr = e.folder ? L"—" : FormatSize(e.bytes);
-        e.modStr = FormatFileTime(fd.ftLastWriteTime);
-        e.glyph = GlyphFor(e.folder, e.ext);
+        e.kind = KindFor(e.folder, e.ext);
         out.push_back(std::move(e));
     } while (FindNextFileW(h, &fd));
-    FindClose(h);
-    return true;
-}
-
-inline void FilterAndSort(const std::vector<Entry>& src, const std::wstring& query, int sortCol, bool desc, std::vector<Entry>& dst) {
-    dst.clear();
-    dst.reserve(src.size());
-    for (const auto& e : src) {
-        if (ContainsICase(e.name, query)) dst.push_back(e);
+    if (GetLastError() != ERROR_NO_MORE_FILES) {
+        err = L"目录读取中断，请刷新";
+        out.clear();
+        return false;
     }
-    std::sort(dst.begin(), dst.end(), [&](const Entry& a, const Entry& b) {
-        if (a.folder != b.folder) return a.folder;
-        int cmp = 0;
-        if (sortCol == 1) cmp = (a.modKey < b.modKey) ? -1 : (a.modKey > b.modKey ? 1 : 0);
-        else if (sortCol == 2) cmp = (a.bytes < b.bytes) ? -1 : (a.bytes > b.bytes ? 1 : 0);
-        if (cmp == 0) cmp = StrCmpLogicalW(a.name.c_str(), b.name.c_str());
-        return desc ? (cmp > 0) : (cmp < 0);
-    });
+    return true;
 }
 
 struct DriveItem {
@@ -227,7 +233,7 @@ inline std::vector<DriveItem> GetDrives() {
 
 inline std::wstring GetKnownFolder(REFKNOWNFOLDERID id) {
     PWSTR p = nullptr;
-    if (SUCCEEDED(SHGetKnownFolderPath(id, 0, nullptr, &p)) && p) {
+    if (SUCCEEDED(SHGetKnownFolderPath(id, KF_FLAG_DONT_VERIFY, nullptr, &p)) && p) {
         std::wstring s(p);
         CoTaskMemFree(p);
         return TrimTrailingSlash(s);
@@ -263,6 +269,7 @@ inline void ClipboardSetFiles(HWND hwnd, const std::vector<std::wstring>& paths,
     HGLOBAL hDrop = GlobalAlloc(GHND | GMEM_SHARE, bytes);
     if (!hDrop) return;
     auto* df = (DROPFILES*)GlobalLock(hDrop);
+    if (!df) { GlobalFree(hDrop); return; }
     df->pFiles = sizeof(DROPFILES);
     df->fWide = TRUE;
     wchar_t* dst = (wchar_t*)((uint8_t*)df + sizeof(DROPFILES));
@@ -273,35 +280,42 @@ inline void ClipboardSetFiles(HWND hwnd, const std::vector<std::wstring>& paths,
     *dst = L'\0';
     GlobalUnlock(hDrop);
 
-    HGLOBAL hEffect = GlobalAlloc(GHND | GMEM_SHARE, sizeof(DWORD));
+    HGLOBAL hEffect = GlobalAlloc(GHND, sizeof(DWORD));
     if (hEffect) {
-        *(DWORD*)GlobalLock(hEffect) = cut ? DROPEFFECT_MOVE : DROPEFFECT_COPY;
-        GlobalUnlock(hEffect);
+        if (auto* effect = (DWORD*)GlobalLock(hEffect)) {
+            *effect = cut ? DROPEFFECT_MOVE : DROPEFFECT_COPY;
+            GlobalUnlock(hEffect);
+        } else {
+            GlobalFree(hEffect);
+            hEffect = nullptr;
+        }
     }
-
+    // Clipboard ownership transfers only if SetClipboardData succeeds.
     if (OpenClipboard(hwnd)) {
-        EmptyClipboard();
-        SetClipboardData(CF_HDROP, hDrop);
-        UINT cfEffect = RegisterClipboardFormatW(CFSTR_PREFERREDDROPEFFECT);
-        if (hEffect) SetClipboardData(cfEffect, hEffect);
+        if (EmptyClipboard() && SetClipboardData(CF_HDROP, hDrop)) {
+            hDrop = nullptr;
+            UINT format = RegisterClipboardFormatW(CFSTR_PREFERREDDROPEFFECT);
+            if (format && hEffect && SetClipboardData(format, hEffect)) hEffect = nullptr;
+        }
         CloseClipboard();
-    } else {
-        GlobalFree(hDrop);
-        if (hEffect) GlobalFree(hEffect);
     }
+    if (hDrop) GlobalFree(hDrop);
+    if (hEffect) GlobalFree(hEffect);
 }
 
 inline void ClipboardSetText(HWND hwnd, const std::wstring& text) {
     size_t bytes = (text.size() + 1) * sizeof(wchar_t);
-    HGLOBAL h = GlobalAlloc(GHND | GMEM_SHARE, bytes);
+    HGLOBAL h = GlobalAlloc(GHND, bytes);
     if (!h) return;
-    memcpy(GlobalLock(h), text.c_str(), bytes);
+    void* data = GlobalLock(h);
+    if (!data) { GlobalFree(h); return; }
+    memcpy(data, text.c_str(), bytes);
     GlobalUnlock(h);
     if (OpenClipboard(hwnd)) {
-        EmptyClipboard();
-        SetClipboardData(CF_UNICODETEXT, h);
+        if (EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, h)) h = nullptr;
         CloseClipboard();
-    } else GlobalFree(h);
+    }
+    if (h) GlobalFree(h);
 }
 
 inline bool ClipboardPasteFiles(HWND hwnd, const std::wstring& destDir) {
@@ -321,7 +335,7 @@ inline bool ClipboardPasteFiles(HWND hwnd, const std::wstring& destDir) {
     UINT cfEffect = RegisterClipboardFormatW(CFSTR_PREFERREDDROPEFFECT);
     if (HANDLE hEff = GetClipboardData(cfEffect)) {
         if (auto* p = (DWORD*)GlobalLock(hEff)) {
-            cut = (*p & DROPEFFECT_MOVE) != 0;
+            cut = GlobalSize(hEff) >= sizeof(DWORD) && (*p & DROPEFFECT_MOVE) != 0;
             GlobalUnlock(hEff);
         }
     }
@@ -336,10 +350,11 @@ inline std::wstring ReadTextPreview(const std::wstring& path) {
     if (h == INVALID_HANDLE_VALUE) return L"无法读取文件内容";
     std::vector<uint8_t> buf(16384);
     DWORD read = 0;
-    ReadFile(h, buf.data(), (DWORD)buf.size(), &read, nullptr);
+    BOOL ok = ReadFile(h, buf.data(), (DWORD)buf.size(), &read, nullptr);
     LARGE_INTEGER total{};
     GetFileSizeEx(h, &total);
     CloseHandle(h);
+    if (!ok) return L"无法读取文件内容";
     if (read == 0) return L"（空文件）";
 
     std::wstring out;
@@ -363,38 +378,111 @@ struct DecodedImage {
     std::vector<uint8_t> bgra;
 };
 
+inline unsigned ImageOrientation(IWICBitmapFrameDecode* frame, bool jpeg) {
+    ComPtr<IWICMetadataQueryReader> metadata;
+    if (FAILED(frame->GetMetadataQueryReader(&metadata))) return 1;
+    PROPVARIANT tag{};
+    unsigned orientation = 1;
+    if (SUCCEEDED(metadata->GetMetadataByName(jpeg ? L"/app1/ifd/{ushort=274}" : L"/ifd/{ushort=274}", &tag))
+        && tag.vt == VT_UI2 && tag.uiVal >= 1 && tag.uiVal <= 8) orientation = tag.uiVal;
+    PropVariantClear(&tag);
+    return orientation;
+}
+
+inline bool CopyScaledPixels(IWICImagingFactory* wic, IWICBitmapSource* source, UINT w, UINT h,
+                             UINT maxEdge, unsigned orientation, DecodedImage& out) {
+    if (!wic || !source || !w || !h || !maxEdge || orientation < 1 || orientation > 8) return false;
+    ComPtr<IWICBitmapSource> src = source;
+    UINT dw = w, dh = h;
+    const auto longest = std::max(w, h);
+    if (longest > maxEdge) {
+        dw = std::max(1u, (UINT)((uint64_t)w * maxEdge / longest));
+        dh = std::max(1u, (UINT)((uint64_t)h * maxEdge / longest));
+        ComPtr<IWICBitmapScaler> scaler;
+        if (FAILED(wic->CreateBitmapScaler(&scaler)) ||
+            FAILED(scaler->Initialize(src.Get(), dw, dh, WICBitmapInterpolationModeFant))) return false;
+        src = scaler;
+    }
+    // Apply camera orientation after scaling so a sideways photo never needs
+    // a second full-resolution pixel buffer.
+    if (orientation != 1) {
+        constexpr int transforms[] = {
+            0, 0, WICBitmapTransformFlipHorizontal, WICBitmapTransformRotate180,
+            WICBitmapTransformFlipVertical, WICBitmapTransformRotate270 | WICBitmapTransformFlipHorizontal,
+            WICBitmapTransformRotate90, WICBitmapTransformRotate90 | WICBitmapTransformFlipHorizontal,
+            WICBitmapTransformRotate270
+        };
+        // A flip rotator can pull scan lines in reverse order. Materialize the
+        // scaled image once to avoid repeatedly restarting a streaming decoder.
+        ComPtr<IWICBitmap> scaled;
+        ComPtr<IWICBitmapFlipRotator> rotated;
+        if (FAILED(wic->CreateBitmapFromSource(src.Get(), WICBitmapCacheOnLoad, &scaled)) ||
+            FAILED(wic->CreateBitmapFlipRotator(&rotated)) ||
+            FAILED(rotated->Initialize(scaled.Get(), (WICBitmapTransformOptions)transforms[orientation]))) return false;
+        src = rotated;
+        if (orientation >= 5) std::swap(dw, dh);
+    }
+    ComPtr<IWICFormatConverter> conv;
+    if (FAILED(wic->CreateFormatConverter(&conv)) ||
+        FAILED(conv->Initialize(src.Get(), GUID_WICPixelFormat32bppPBGRA,
+            WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom))) return false;
+    out.bgra.resize((size_t)dw * dh * 4);
+    if (FAILED(conv->CopyPixels(nullptr, dw * 4, (UINT)out.bgra.size(), out.bgra.data()))) return false;
+    out.width = (int)dw;
+    out.height = (int)dh;
+    return true;
+}
+
 inline bool DecodeWithWIC(IWICImagingFactory* wic, const std::wstring& path, int maxEdge, DecodedImage& out) {
+    if (!wic || maxEdge <= 0) return false;
     ComPtr<IWICBitmapDecoder> dec;
     if (FAILED(wic->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &dec)))
         return false;
     ComPtr<IWICBitmapFrameDecode> frame;
     if (FAILED(dec->GetFrame(0, &frame))) return false;
     UINT ow = 0, oh = 0;
-    if (FAILED(frame->GetSize(&ow, &oh)) || ow == 0 || oh == 0 || (uint64_t)ow * oh > 80000000ULL) return false;
-    out.origW = (int)ow;
-    out.origH = (int)oh;
-    double scale = (maxEdge > 0 && (int)std::max(ow, oh) > maxEdge) ? ((double)maxEdge / std::max(ow, oh)) : 1.0;
-    UINT dw = std::max(1u, (UINT)(ow * scale));
-    UINT dh = std::max(1u, (UINT)(oh * scale));
-
-    ComPtr<IWICBitmapSource> src = frame;
-    if (dw != ow || dh != oh) {
-        ComPtr<IWICBitmapScaler> scaler;
-        if (SUCCEEDED(wic->CreateBitmapScaler(&scaler)) &&
-            SUCCEEDED(scaler->Initialize(frame.Get(), dw, dh, WICBitmapInterpolationModeFant))) {
-            src = scaler;
+    if (FAILED(frame->GetSize(&ow, &oh)) || !ow || !oh) return false;
+    GUID format{};
+    dec->GetContainerFormat(&format);
+    if (format == GUID_ContainerFormatIco) {
+        // The first ICO frame is often a 16px taskbar icon. Inspect only sizes
+        // and decode the smallest frame that meets the requested resolution.
+        UINT count = 0;
+        dec->GetFrameCount(&count);
+        const UINT target = std::min(256u, (UINT)maxEdge);
+        for (UINT i = 1; i < std::min(count, 32u); ++i) {
+            const UINT current = std::max(ow, oh);
+            if (current == target) break;
+            ComPtr<IWICBitmapFrameDecode> next;
+            UINT w = 0, h = 0;
+            if (FAILED(dec->GetFrame(i, &next)) || FAILED(next->GetSize(&w, &h)) ||
+                !w || !h || w > 256 || h > 256) continue;
+            const UINT edge = std::max(w, h);
+            if (current < target ? edge > current : (edge >= target && edge < current)) {
+                frame = std::move(next);
+                ow = w;
+                oh = h;
+            }
         }
     }
-    ComPtr<IWICFormatConverter> conv;
-    if (FAILED(wic->CreateFormatConverter(&conv))) return false;
-    if (FAILED(conv->Initialize(src.Get(), GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom)))
-        return false;
+    const bool jpeg = format == GUID_ContainerFormatJpeg;
+    const bool camera = jpeg || format == GUID_ContainerFormatTiff;
+    const unsigned orientation = camera ? ImageOrientation(frame.Get(), jpeg) : 1;
+    out.origW = (int)(orientation >= 5 ? oh : ow);
+    out.origH = (int)(orientation >= 5 ? ow : oh);
 
-    out.width = (int)dw;
-    out.height = (int)dh;
-    out.bgra.resize((size_t)dw * dh * 4);
-    if (FAILED(conv->CopyPixels(nullptr, dw * 4, (UINT)out.bgra.size(), out.bgra.data()))) return false;
-    return true;
+    // Camera JPEGs often contain a ready-made thumbnail. Skip tiny, cropped
+    // or damaged thumbnails and always use the real image for the inspector.
+    if (camera && maxEdge <= 256 && std::max(ow, oh) > (UINT)maxEdge) {
+        ComPtr<IWICBitmapSource> embedded;
+        UINT w = 0, h = 0;
+        if (SUCCEEDED(frame->GetThumbnail(&embedded)) && embedded && SUCCEEDED(embedded->GetSize(&w, &h)) &&
+            w && h && std::max(w, h) >= (UINT)std::min(160, maxEdge) && std::max(w, h) <= 1024 &&
+            std::abs((double)w * oh / ((double)h * ow) - 1.) < .035 &&
+            CopyScaledPixels(wic, embedded.Get(), w, h, maxEdge, orientation, out)) return true;
+    }
+    if ((uint64_t)ow * oh > 80000000ULL) return false;
+    return CopyScaledPixels(wic, frame.Get(), ow, oh, maxEdge, orientation, out);
 }
 
 inline bool DecodeWithShellThumb(const std::wstring& path, int size, DecodedImage& out) {
@@ -402,10 +490,14 @@ inline bool DecodeWithShellThumb(const std::wstring& path, int size, DecodedImag
     if (FAILED(SHCreateItemFromParsingName(path.c_str(), nullptr, IID_PPV_ARGS(&factory)))) return false;
     HBITMAP hbmp = nullptr;
     SIZE sz{ size, size };
-    if (FAILED(factory->GetImage(sz, SIIGBF_THUMBNAILONLY | SIIGBF_BIGGERSIZEOK, &hbmp)) || !hbmp) return false;
+    if (FAILED(factory->GetImage(sz, SIIGBF_THUMBNAILONLY, &hbmp)) || !hbmp) return false;
+    struct ScopedBitmap {
+        HBITMAP handle;
+        ~ScopedBitmap() { DeleteObject(handle); }
+    } release{ hbmp };
     BITMAP bm{};
-    GetObjectW(hbmp, sizeof(bm), &bm);
-    if (bm.bmWidth <= 0 || bm.bmHeight <= 0) { DeleteObject(hbmp); return false; }
+    if (!GetObjectW(hbmp, sizeof(bm), &bm) || bm.bmWidth <= 0 || bm.bmHeight <= 0 ||
+        bm.bmWidth > size || bm.bmHeight > size) return false;
 
     BITMAPINFO bi{};
     bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -421,144 +513,12 @@ inline bool DecodeWithShellThumb(const std::wstring& path, int size, DecodedImag
     HDC hdc = GetDC(nullptr);
     int ok = GetDIBits(hdc, hbmp, 0, bm.bmHeight, out.bgra.data(), &bi, DIB_RGB_COLORS);
     ReleaseDC(nullptr, hdc);
-    DeleteObject(hbmp);
-    if (!ok) return false;
+    if (ok != bm.bmHeight) return false;
     // Ensure opaque alpha if shell returned 0-alpha BGR
     bool hasAlpha = false;
     for (size_t i = 3; i < out.bgra.size(); i += 4) if (out.bgra[i] != 0) { hasAlpha = true; break; }
     if (!hasAlpha) for (size_t i = 3; i < out.bgra.size(); i += 4) out.bgra[i] = 255;
     return true;
 }
-
-class ThumbEngine {
-public:
-    void Start(HWND notifyWnd) {
-        hwnd_ = notifyWnd;
-        stop_ = false;
-        worker_ = std::thread([this] { Loop(); });
-    }
-    void Stop() {
-        { std::lock_guard lk(mtx_); stop_ = true; queue_.clear(); }
-        cv_.notify_all();
-        if (worker_.joinable()) worker_.join();
-    }
-    void ClearPending() {
-        std::lock_guard lk(mtx_);
-        queue_.clear();
-    }
-    void ClearAll() {
-        std::lock_guard lk(mtx_);
-        queue_.clear();
-        cache_.clear();
-        lru_.clear();
-        failed_.clear();
-    }
-    bool TryGetThumb(const std::wstring& path, DecodedImage& out) {
-        std::lock_guard lk(mtx_);
-        auto it = cache_.find(path);
-        if (it == cache_.end()) return false;
-        lru_.splice(lru_.begin(), lru_, it->second.lruIt);
-        out = it->second.img;
-        return true;
-    }
-    bool IsFailed(const std::wstring& path) {
-        std::lock_guard lk(mtx_);
-        return failed_.find(path) != failed_.end();
-    }
-    void RequestThumb(const std::wstring& path, bool isVideo) {
-        std::lock_guard lk(mtx_);
-        if (cache_.count(path) || failed_.count(path) || pending_.count(path)) return;
-        if (queue_.size() > 80) {
-            pending_.erase(queue_.front().path);
-            queue_.pop_front();
-        }
-        pending_.insert(path);
-        queue_.push_back({ path, false, isVideo, 0 });
-        cv_.notify_one();
-    }
-    void RequestPreview(const std::wstring& path, bool isVideo, uint64_t seq) {
-        std::lock_guard lk(mtx_);
-        previewSeq_ = seq;
-        queue_.push_front({ path, true, isVideo, seq });
-        cv_.notify_one();
-    }
-    bool TakePreview(uint64_t expectedSeq, DecodedImage& out, bool& ok) {
-        std::lock_guard lk(mtx_);
-        if (readyPreviewSeq_ != expectedSeq) return false;
-        out = readyPreview_;
-        ok = readyPreviewOk_;
-        return true;
-    }
-
-private:
-    struct Req { std::wstring path; bool isPreview; bool isVideo; uint64_t seq; };
-    struct CacheNode { DecodedImage img; std::list<std::wstring>::iterator lruIt; };
-
-    void Loop() {
-        CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-        ComPtr<IWICImagingFactory> wic;
-        CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic));
-        for (;;) {
-            Req req;
-            {
-                std::unique_lock lk(mtx_);
-                cv_.wait(lk, [&] { return stop_ || !queue_.empty(); });
-                if (stop_) break;
-                req = std::move(queue_.front());
-                queue_.pop_front();
-                if (!req.isPreview) pending_.erase(req.path);
-            }
-            if (req.isPreview) {
-                if (req.seq != previewSeq_.load()) continue;
-                DecodedImage img;
-                bool ok = req.isVideo ? DecodeWithShellThumb(req.path, 512, img)
-                                      : (wic && DecodeWithWIC(wic.Get(), req.path, 1280, img));
-                {
-                    std::lock_guard lk(mtx_);
-                    if (req.seq == previewSeq_.load()) {
-                        readyPreview_ = std::move(img);
-                        readyPreviewOk_ = ok;
-                        readyPreviewSeq_ = req.seq;
-                    }
-                }
-                if (hwnd_) PostMessageW(hwnd_, WM_APP_PREVIEW_READY, (WPARAM)req.seq, 0);
-            } else {
-                DecodedImage img;
-                bool ok = req.isVideo ? DecodeWithShellThumb(req.path, 224, img)
-                                      : (wic && DecodeWithWIC(wic.Get(), req.path, 224, img));
-                {
-                    std::lock_guard lk(mtx_);
-                    if (ok) {
-                        lru_.push_front(req.path);
-                        cache_[req.path] = { std::move(img), lru_.begin() };
-                        while (cache_.size() > 160) {
-                            cache_.erase(lru_.back());
-                            lru_.pop_back();
-                        }
-                    } else {
-                        failed_.insert(req.path);
-                    }
-                }
-                if (hwnd_) PostMessageW(hwnd_, WM_APP_THUMB_READY, 0, 0);
-            }
-        }
-        wic.Reset();
-        CoUninitialize();
-    }
-
-    HWND hwnd_ = nullptr;
-    std::thread worker_;
-    std::mutex mtx_;
-    std::condition_variable cv_;
-    bool stop_ = false;
-    std::deque<Req> queue_;
-    std::unordered_map<std::wstring, CacheNode> cache_;
-    std::list<std::wstring> lru_;
-    std::unordered_set<std::wstring> pending_, failed_;
-    std::atomic<uint64_t> previewSeq_{ 0 };
-    uint64_t readyPreviewSeq_ = 0;
-    DecodedImage readyPreview_;
-    bool readyPreviewOk_ = false;
-};
 
 } // namespace fd

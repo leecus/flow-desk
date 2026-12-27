@@ -1,6 +1,7 @@
+param([string]$OutputDirectory = 'build', [switch]$Test)
 $ErrorActionPreference = 'Stop'
 $dir = $PSScriptRoot
-$outDir = Join-Path $dir 'build'
+$outDir = [IO.Path]::GetFullPath((Join-Path $dir $OutputDirectory))
 New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 
 $vc = 'C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat'
@@ -10,15 +11,19 @@ if (!(Test-Path $vc)) {
     $vc = Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
 }
 
+$source = if ($Test) { 'tests.cpp' } else { 'main.cpp' }
+$target = if ($Test) { 'FlowDeskTests' } else { 'FlowDeskCpp' }
+$subsystem = if ($Test) { 'CONSOLE' } else { 'WINDOWS' }
 $cmd = @"
 call "$vc" >nul
+cd /d "$dir"
 rc /nologo /fo "$outDir\app.res" "$dir\app.rc"
 if errorlevel 1 exit /b 1
 cl /nologo /std:c++20 /O2 /GL /MT /EHsc /W3 /utf-8 /DUNICODE /D_UNICODE /DNDEBUG ^
-  "$dir\main.cpp" "$outDir\app.res" ^
-  /Fo"$outDir\main.obj" /Fe"$outDir\FlowDeskCpp.exe" ^
-  /link /SUBSYSTEM:WINDOWS /LTCG /OPT:REF /OPT:ICF ^
-  d2d1.lib dwrite.lib windowscodecs.lib dwmapi.lib shell32.lib ole32.lib user32.lib gdi32.lib shlwapi.lib uxtheme.lib
+  "$dir\$source" "$outDir\app.res" ^
+  /Fo"$outDir\$target.obj" /Fe"$outDir\$target.exe" ^
+  /link /SUBSYSTEM:$subsystem /LTCG /OPT:REF /OPT:ICF ^
+  d2d1.lib dwrite.lib windowscodecs.lib dwmapi.lib shell32.lib ole32.lib oleaut32.lib oleacc.lib uiautomationcore.lib uuid.lib comctl32.lib user32.lib gdi32.lib shlwapi.lib uxtheme.lib
 "@
 
 $bat = Join-Path $outDir 'compile.bat'
@@ -26,5 +31,9 @@ Set-Content -Path $bat -Value $cmd -Encoding ASCII
 & cmd.exe /c "`"$bat`""
 if ($LASTEXITCODE -ne 0) { throw "Build failed ($LASTEXITCODE)" }
 
-$exe = Get-Item (Join-Path $outDir 'FlowDeskCpp.exe')
+$exe = Get-Item (Join-Path $outDir "$target.exe")
+if ($Test) {
+    & $exe.FullName
+    if ($LASTEXITCODE -ne 0) { throw "Tests failed ($LASTEXITCODE)" }
+}
 Write-Host ("Built: {0}  ({1:N1} KB / {2:N2} MB)" -f $exe.FullName, ($exe.Length / 1KB), ($exe.Length / 1MB))
