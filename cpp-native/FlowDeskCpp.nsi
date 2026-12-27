@@ -3,19 +3,25 @@
 !include "x64.nsh"
 !include "LogicLib.nsh"
 !include "FileFunc.nsh"
-Name "FlowDesk C++ Native"
-OutFile "FlowDesk-Cpp-Setup-x64.exe"
+!ifndef BUILD_DIR
+  !define BUILD_DIR "build"
+!endif
+!define APP_EXE "${BUILD_DIR}\FlowDeskCpp.exe"
+!getdllversion "${APP_EXE}" FLOWDESK_
+!define APP_VERSION "${FLOWDESK_1}.${FLOWDESK_2}.${FLOWDESK_3}"
+Name "FlowDesk C++ Native ${APP_VERSION}"
+OutFile "${BUILD_DIR}\FlowDesk-Cpp-Setup-x64.exe"
 InstallDir "$LOCALAPPDATA\Programs\FlowDeskCpp"
 RequestExecutionLevel user
 SetCompressor /SOLID lzma
 SetCompressorDictSize 16
-BrandingText "FlowDesk C++ Native  •  Windows x64"
+BrandingText "Windows x64"
 !define APPKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\FlowDeskCpp"
 !define MUI_ICON "..\flow.ico"
 !define MUI_UNICON "..\flow.ico"
 !define MUI_ABORTWARNING
 !define MUI_WELCOMEPAGE_TITLE "欢迎安装 FlowDesk C++ 原生版"
-!define MUI_WELCOMEPAGE_TEXT "纯 C++20 / Direct2D 原生多窗格文件管理器，无外部运行时依赖，极致轻量。$\r$\n$\r$\n安装位置$\r$\n$INSTDIR"
+!define MUI_WELCOMEPAGE_TEXT "安装位置$\r$\n$INSTDIR$\r$\n$\r$\n仅为当前用户安装。"
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_COMPONENTS
 !insertmacro MUI_PAGE_INSTFILES
@@ -26,10 +32,12 @@ BrandingText "FlowDesk C++ Native  •  Windows x64"
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_UNPAGE_FINISH
 !insertmacro MUI_LANGUAGE "SimpChinese"
-VIProductVersion "1.1.0.0"
+VIProductVersion "${APP_VERSION}.${FLOWDESK_4}"
+VIAddVersionKey "ProductVersion" "${APP_VERSION}"
+VIAddVersionKey "CompanyName" "leecus"
 VIAddVersionKey "FileDescription" "FlowDesk C++ Native 安装程序"
 VIAddVersionKey "ProductName" "FlowDesk C++ Native"
-VIAddVersionKey "FileVersion" "1.1.0"
+VIAddVersionKey "FileVersion" "${APP_VERSION}"
 VIAddVersionKey "LegalCopyright" "FlowDesk"
 Function .onInit
   ${IfNot} ${RunningX64}
@@ -41,14 +49,17 @@ Section "FlowDesk C++ 主程序" App
   SectionIn RO
   SetShellVarContext current
   SetOutPath "$INSTDIR"
-  File "build\FlowDeskCpp.exe"
+  File "${APP_EXE}"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   CreateShortcut "$SMPROGRAMS\FlowDesk C++.lnk" "$INSTDIR\FlowDeskCpp.exe"
   WriteRegStr HKCU "${APPKEY}" "DisplayName" "FlowDesk C++ Native"
   WriteRegStr HKCU "${APPKEY}" "DisplayIcon" "$INSTDIR\FlowDeskCpp.exe"
   WriteRegStr HKCU "${APPKEY}" "InstallLocation" "$INSTDIR"
-  WriteRegStr HKCU "${APPKEY}" "DisplayVersion" "1.1.0"
+  WriteRegStr HKCU "${APPKEY}" "DisplayVersion" "${APP_VERSION}"
+  WriteRegStr HKCU "${APPKEY}" "Publisher" "leecus"
+  WriteRegStr HKCU "${APPKEY}" "URLInfoAbout" "https://github.com/leecus/flow-desk"
   WriteRegStr HKCU "${APPKEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
+  WriteRegStr HKCU "${APPKEY}" "QuietUninstallString" '"$INSTDIR\Uninstall.exe" /S'
   WriteRegDWORD HKCU "${APPKEY}" "NoModify" 1
   WriteRegDWORD HKCU "${APPKEY}" "NoRepair" 1
   ${GetSize} "$INSTDIR" "/S=0K" $0 $1 $2

@@ -1,1 +1,34 @@
+#include <winver.h>
+
+#define APP_VERSION 1,2,0,0
+#define APP_VERSION_TEXT "1.2.0"
+
 1 ICON "..\\flow.ico"
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION APP_VERSION
+ PRODUCTVERSION APP_VERSION
+ FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
+ FILEFLAGS 0
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_APP
+ FILESUBTYPE VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", "leecus"
+            VALUE "FileDescription", "FlowDesk C++ Native"
+            VALUE "FileVersion", APP_VERSION_TEXT
+            VALUE "InternalName", "FlowDeskCpp"
+            VALUE "OriginalFilename", "FlowDeskCpp.exe"
+            VALUE "ProductName", "FlowDesk C++ Native"
+            VALUE "ProductVersion", APP_VERSION_TEXT
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

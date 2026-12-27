@@ -1,5 +1,12 @@
-param([string]$OutputDirectory = 'build', [switch]$Test)
+param(
+    [string]$OutputDirectory = 'build',
+    [switch]$Test,
+    [switch]$Installer,
+    [string]$MakeNSIS = "$([Environment]::GetFolderPath('ProgramFilesX86'))\NSIS\makensis.exe"
+)
 $ErrorActionPreference = 'Stop'
+if ($Test -and $Installer) { throw 'Build tests and the installer separately.' }
+if ($Installer -and !(Test-Path -LiteralPath $MakeNSIS -PathType Leaf)) { throw "NSIS not found: $MakeNSIS" }
 $dir = $PSScriptRoot
 $outDir = [IO.Path]::GetFullPath((Join-Path $dir $OutputDirectory))
 New-Item -ItemType Directory -Force -Path $outDir | Out-Null
@@ -37,3 +44,13 @@ if ($Test) {
     if ($LASTEXITCODE -ne 0) { throw "Tests failed ($LASTEXITCODE)" }
 }
 Write-Host ("Built: {0}  ({1:N1} KB / {2:N2} MB)" -f $exe.FullName, ($exe.Length / 1KB), ($exe.Length / 1MB))
+
+if ($Installer) {
+    & $MakeNSIS /V2 /WX '/INPUTCHARSET' 'UTF8' "/DBUILD_DIR=$outDir" "$dir\FlowDeskCpp.nsi"
+    if ($LASTEXITCODE -ne 0) { throw "Installer build failed ($LASTEXITCODE)" }
+    $setup = Get-Item -LiteralPath (Join-Path $outDir 'FlowDesk-Cpp-Setup-x64.exe')
+    if (!$exe.VersionInfo.ProductVersion -or $setup.VersionInfo.ProductVersion -ne $exe.VersionInfo.ProductVersion) {
+        throw 'The application and installer version must match.'
+    }
+    Write-Host ("Installer: {0}  (v{1})" -f $setup.FullName, $setup.VersionInfo.ProductVersion)
+}

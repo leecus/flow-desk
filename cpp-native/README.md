@@ -1,21 +1,33 @@
 # FlowDesk C++ Native
 
-FlowDesk 的纯 C++20 / Win32 / Direct2D / DirectWrite 原生实现版本：无 .NET 运行时依赖、静态链接 CRT（`/MT`），单文件体积约 **346 KB**。
+适用于 Windows x64 的多窗格文件管理器。使用 C++20、Win32、Direct2D 和 DirectWrite，静态链接 CRT（`/MT`），无需单独安装 .NET 或 VC++ 运行库。
+
+## 安装
+
+在 [GitHub Releases](https://github.com/leecus/flow-desk/releases) 中选择标签以 `-cpp` 结尾的版本。
+
+- **FlowDesk-Cpp-Setup-x64.exe** 安装到当前用户的 `%LOCALAPPDATA%\Programs\FlowDeskCpp`，提供开始菜单入口、可选桌面快捷方式和卸载程序。
+- **FlowDeskCpp-x64.exe** 是可直接运行的单文件程序。
+
+升级前请先关闭正在运行的 FlowDesk C++，再运行新版安装程序。
 
 ## 特性
 
-- **极简无边框界面**：`WM_NCCALCSIZE` / `WM_NCHITTEST` 自定义一体顶栏 + Windows 11 原生圆角（`DWMWCP_ROUND`），支持浅色/深色模式、海蓝/松绿/紫藤三套主题与字号缩放。
-- **多窗格与多标签**：单栏 / 双栏 / 四格布局、可拖动分隔线、独立标签页、可点击 `/` 面包屑路径栏（`Ctrl+L` 编辑路径）与实时筛选（`Ctrl+F`）。
-- **双视图与异步缩略图**：虚拟化详细列表与缩略图画廊，图片采用 WIC 异步解码，视频封面走原生 `IShellItemImageFactory`。
-- **内置文件预览（空格 / `Alt+P`）**：支持图片缩放预览、文本/代码等宽预览与文件元数据展示。
-- **原生文件操作**：复制/剪切/粘贴（系统剪贴板 `CF_HDROP`）、新建文件夹（`Ctrl+Shift+N`）、重命名（`F2`）、移至回收站（`Delete`）、右键菜单与侧边栏实时磁盘剩余空间条。
+- 单栏、双栏和四格布局，支持独立标签页、可拖动分隔线和键盘导航。`Ctrl+B` 折叠侧栏，`F6` 切换窗格。
+- 石墨、海蓝、松绿和紫藤四套配色，支持浅色、深色模式及字号调整。
+- `Ctrl+L` 编辑路径，`Ctrl+F` 筛选当前目录，`Ctrl+1` 切换列表，`Ctrl+2` 切换缩略图。
+- 目录读取和图片、视频缩略图加载在后台进行。视频封面取决于 Windows 的格式支持。
+- 空格键或 `Alt+P` 打开预览，支持图片缩放、视频封面、文本、代码和文件元数据。
+- 支持复制、剪切、粘贴、新建文件夹、重命名、收藏和删除确认。
 
 ## 编译
 
-需安装 Visual Studio 2022/2026 C++ 桌面开发工具链（MSVC x64 + Windows SDK），在仓库根目录或 `cpp-native` 目录执行：
+安装 Visual Studio 的 C++ 桌面开发工具链（MSVC x64、Windows SDK）。生成安装包还需安装 NSIS 3。以下命令在仓库根目录运行。
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\cpp-native\build.ps1
+.\cpp-native\build.ps1              # 构建主程序
+.\cpp-native\build.ps1 -Test        # 编译并运行回归测试
+.\cpp-native\build.ps1 -Installer   # 构建主程序和安装包
 ```
 
-输出产物位于 `cpp-native\build\FlowDeskCpp.exe`。
+默认输出到 `cpp-native\build\`。安装包从主程序的版本资源读取版本号，发版时请同步更新 `app.rc` 中的 `APP_VERSION` 和 `APP_VERSION_TEXT`。
