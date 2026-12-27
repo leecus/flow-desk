@@ -65,10 +65,11 @@ sealed class PdfView : DockPanel
     public PdfView(string path, CancellationToken token)
     {
         this.path = path; this.token = token;
-        var bar = Row(); bar.HorizontalAlignment = HorizontalAlignment.Center;
+        var bar = Row(); bar.HorizontalAlignment = HorizontalAlignment.Center; bar.Margin = new Thickness(0, 8, 0, 0);
         this.Add(bar, Dock.Bottom);
-        prev = Btn("\uE76B", "", () => Render(index - 1), "上一页");
-        next = Btn("\uE76C", "", () => Render(index + 1), "下一页");
+        prev = Btn("\uE76B", "", () => Render(index - 1), "上一页", "Sub"); prev.MinHeight = 24; prev.Padding = new Thickness(7, 2, 7, 2);
+        next = Btn("\uE76C", "", () => Render(index + 1), "下一页", "Sub"); next.MinHeight = 24; next.Padding = new Thickness(7, 2, 7, 2);
+        number.Margin = new Thickness(6, 0, 6, 0);
         bar.Children.Add(prev); bar.Children.Add(number); bar.Children.Add(next);
         scroll.Content = page; this.Add(scroll);
         void Zoom(bool enlarge)
@@ -77,7 +78,8 @@ sealed class PdfView : DockPanel
             page.Width = enlarge ? Math.Max(640, scroll.ActualWidth * 2) : double.NaN;
         }
         Zoom(false);
-        bar.Children.Add(Btn("\uE71E", "", () => Zoom(double.IsNaN(page.Width)), "切换放大 / 适应窗口"));
+        var zoomBtn = Btn("\uE71E", "", () => Zoom(double.IsNaN(page.Width)), "切换放大 / 适应窗口", "Sub"); zoomBtn.MinHeight = 24; zoomBtn.Padding = new Thickness(7, 2, 7, 2);
+        bar.Children.Add(zoomBtn);
         Render(0);
     }
     internal async void Render(uint target)
@@ -120,12 +122,14 @@ sealed class MovieView : DockPanel, IDisposable
         this.item = item; this.token = token;
         var controls = new DockPanel { Margin = new Thickness(0, 6, 0, 0) };
         this.Add(controls, Dock.Bottom);
-        play = controls.Add(Btn("\uE768", "", Toggle, "播放 / 暂停"), Dock.Left);
+        play = controls.Add(Btn("\uE768", "", Toggle, "播放 / 暂停", "Ink"), Dock.Left); play.MinHeight = 24; play.Padding = new Thickness(7, 2, 7, 2);
         sound = controls.Add(Btn("\uE74F", "", () =>
         {
             if (Player != null) { Player.IsMuted = !Player.IsMuted; UpdateButtons(); }
-        }, "静音 / 开启声音"), Dock.Right);
+        }, "静音 / 开启声音", "Sub"), Dock.Right);
+        sound.MinHeight = 24; sound.Padding = new Thickness(7, 2, 7, 2);
         sound.IsEnabled = false; controls.Add(clock); clock.TextAlignment = TextAlignment.Center;
+        seek.Margin = new Thickness(0, 6, 0, 0);
         this.Add(seek, Dock.Bottom);
         this.Add(screen);
         seek.ValueChanged += (_, _) => { if (!sync && Player != null && seek.IsEnabled) Player.Position = TimeSpan.FromSeconds(seek.Value); };

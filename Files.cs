@@ -17,6 +17,18 @@ record Entry(string Name, string Path, bool Folder, long Bytes, DateTime Modifie
         while (n >= 1024 && i < 4) { n /= 1024; i++; }
         return $"{n:0.#} {"B KB MB GB TB".Split()[i]}";
     }
+    public string Category => Folder ? "Folder" : System.IO.Path.GetExtension(Name).ToLowerInvariant() switch
+    {
+        ".jpg" or ".jpeg" or ".png" or ".gif" or ".webp" or ".bmp" or ".heic" or ".ico" or ".tif" or ".tiff" => "Image",
+        ".mp4" or ".m4v" or ".avi" or ".mov" or ".mkv" or ".webm" or ".wmv" or ".mpg" or ".mpeg" or ".3gp" or ".m2ts" => "Video",
+        ".wav" or ".mp3" or ".flac" or ".aac" or ".ogg" or ".m4a" => "Audio",
+        ".pdf" => "Pdf",
+        ".xlsx" or ".xls" or ".xlsm" or ".csv" => "Sheet",
+        ".pptx" or ".ppt" or ".pptm" => "Slide",
+        ".zip" or ".7z" or ".rar" or ".tar" or ".gz" => "Archive",
+        ".cs" or ".cpp" or ".c" or ".h" or ".js" or ".ts" or ".py" or ".html" or ".css" or ".json" or ".xml" or ".yaml" or ".yml" or ".xaml" or ".ps1" or ".sql" => "Code",
+        _ => "Doc"
+    };
     public string Glyph => Folder ? "\uE8D5" : System.IO.Path.GetExtension(Name).ToLowerInvariant() switch
     {
         ".jpg" or ".jpeg" or ".png" or ".gif" or ".webp" => "\uEB9F",

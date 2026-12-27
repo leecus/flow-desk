@@ -3,7 +3,8 @@ namespace FlowDesk;
 
 class Inspector : Border
 {
-    readonly TextBlock name = Label("", "Ink", 16, true), details = Label("", "Sub", 12);
+    readonly TextBlock name = Label("", "Ink", 13, true), meta = Label("", "Sub", 12), modified = Label("", "Muted", 12);
+    readonly StackPanel metaBlock = new() { Margin = new Thickness(0, 12, 0, 0) };
     readonly ContentControl view = new() { HorizontalContentAlignment = HorizontalAlignment.Stretch, VerticalContentAlignment = VerticalAlignment.Stretch };
     CancellationTokenSource? work;
     Entry? shown;
@@ -11,32 +12,42 @@ class Inspector : Border
     internal object Content => view.Content;
     public Inspector(Action close)
     {
-        Width = 275; CornerRadius = new(12); Padding = new(15); Margin = new(7, 3, 0, 3); this.Paint("Card");
+        Width = 280; CornerRadius = new(10); Padding = new(14); Margin = new(4); BorderThickness = new(1); SnapsToDevicePixels = true;
+        this.Paint("Card").Paint("Line", BorderBrushProperty);
         var body = new DockPanel(); Child = body;
-        var head = body.Add(new DockPanel { Margin = new(0, 0, 0, 15) });
-        head.Add(Btn("\uE711", "", close, "关闭预览  Esc"), Dock.Right);
-        head.Add(Label("文件预览", "Ink", 15, true));
-        name.TextWrapping = TextWrapping.Wrap; name.MaxHeight = 68; name.TextTrimming = TextTrimming.CharacterEllipsis;
-        details.TextWrapping = TextWrapping.Wrap; details.LineHeight = 24;
-        details.Margin = new(0, 8, 0, 0); name.Margin = new(0, 14, 0, 0);
-        body.Add(details, Dock.Bottom); body.Add(name, Dock.Bottom);
-        body.Add(Box(view, "Base", 9, 8));
+
+        var head = body.Add(new DockPanel { Margin = new(0, 0, 0, 10) });
+        var closeBtn = Btn("\uE711", "", close, "关闭预览  Esc", "Muted"); closeBtn.Padding = new Thickness(6, 4, 6, 4); closeBtn.MinHeight = 24;
+        head.Add(closeBtn, Dock.Right);
+        head.Add(Label("预览", "Sub", 12, true));
+
+        name.TextWrapping = TextWrapping.Wrap; name.MaxHeight = 44; name.TextTrimming = TextTrimming.CharacterEllipsis;
+        meta.Margin = new Thickness(0, 5, 0, 0);
+        modified.Margin = new Thickness(0, 3, 0, 0);
+        metaBlock.Children.Add(name);
+        metaBlock.Children.Add(meta);
+        metaBlock.Children.Add(modified);
+        body.Add(metaBlock, Dock.Bottom);
+        body.Add(Box(view, "Surface", 8, 10));
     }
     internal async void Display(Entry? item, int count)
     {
         if (shown == item && selected == count) return;
         shown = item; selected = count; work?.Cancel(); work = new(); var token = work.Token;
         if (view.Content is IDisposable resource) resource.Dispose();
-        name.Text = ""; details.Text = "";
+        name.Text = ""; meta.Text = ""; modified.Text = "";
+        metaBlock.Visibility = Visibility.Collapsed;
         void Message(string message)
         {
-            var t = Label(message, "Sub"); t.TextWrapping = TextWrapping.Wrap; t.TextAlignment = TextAlignment.Center;
+            var t = Label(message, "Muted"); t.TextWrapping = TextWrapping.Wrap; t.TextAlignment = TextAlignment.Center;
             view.Content = t;
         }
-        if (count != 1 || item == null) { Message(count == 0 ? "选择一个文件查看内容" : $"已选择 {count} 项"); return; }
+        if (count != 1 || item == null) { Message(count == 0 ? "选择一个文件预览" : $"已选择 {count} 项"); return; }
+        metaBlock.Visibility = Visibility.Visible;
         name.Text = item.Name; name.ToolTip = item.Path;
         string type = item.Folder ? "文件夹" : Path.GetExtension(item.Name).TrimStart('.').ToUpperInvariant();
-        details.Text = $"{type}    {item.Size}\n修改于  {item.Modified:yyyy-MM-dd HH:mm}";
+        meta.Text = item.Folder ? "文件夹" : $"{(type == "" ? "文件" : type)}  ·  {item.Size}";
+        modified.Text = $"{item.Modified:yyyy-MM-dd HH:mm}";
         if (item.Folder) { Message("文件夹"); return; }
         Message("读取中…");
         try
@@ -51,17 +62,23 @@ class Inspector : Border
             }
             else if (Pictures.Supports(item))
             {
-                var bitmap = await Pictures.Get(item, false, token, (w, h) => details.Text = $"{type}    ·    {w} × {h}    ·    {item.Size}\n修改于  {item.Modified:yyyy-MM-dd HH:mm}");
+                var bitmap = await Pictures.Get(item, false, token, (w, h) => meta.Text = $"{type}  ·  {w} × {h}  ·  {item.Size}");
                 if (token.IsCancellationRequested) return;
                 var panel = new DockPanel();
-                var controls = Row(); controls.HorizontalAlignment = HorizontalAlignment.Center;
+                var controls = Row(); controls.HorizontalAlignment = HorizontalAlignment.Center; controls.Margin = new Thickness(0, 8, 0, 0);
                 panel.Add(controls, Dock.Bottom);
                 var picture = new Image { Source = bitmap, Stretch = Stretch.Uniform, Cursor = Cursors.Hand };
                 RenderOptions.SetBitmapScalingMode(picture, BitmapScalingMode.HighQuality);
+                picture.SizeChanged += (_, _) =>
+                {
+                    if (picture.ActualWidth > 0 && picture.ActualHeight > 0)
+                        picture.Clip = new RectangleGeometry(new Rect(0, 0, picture.ActualWidth, picture.ActualHeight), 6, 6);
+                };
                 var viewport = new ScrollViewer { Content = picture, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, VerticalScrollBarVisibility = ScrollBarVisibility.Disabled };
                 panel.Add(viewport);
                 double factor = 1;
-                var percent = Btn("", "适应", () => { }, "恢复适应窗口", "Accent");
+                var percent = Btn("", "适应", () => { }, "恢复适应窗口", "Sub");
+                percent.MinHeight = 24; percent.Padding = new Thickness(8, 2, 8, 2);
                 percent.Click += (_, _) => Zoom(1);
                 void Zoom(double next)
                 {
@@ -71,16 +88,18 @@ class Inspector : Border
                     double scale = Math.Min(viewport.ActualWidth / bitmap.PixelWidth, viewport.ActualHeight / bitmap.PixelHeight);
                     picture.Width = factor == 1 ? double.NaN : bitmap.PixelWidth * scale * factor;
                     picture.Height = factor == 1 ? double.NaN : bitmap.PixelHeight * scale * factor;
-                    percent.Content = Label(factor == 1 ? "适应" : $"{factor:0.#}×", "Accent");
+                    percent.Content = Label(factor == 1 ? "适应" : $"{factor:0.#}×", "Sub", 12);
                     viewport.Dispatcher.InvokeAsync(() =>
                     {
                         viewport.ScrollToHorizontalOffset(viewport.ScrollableWidth / 2);
                         viewport.ScrollToVerticalOffset(viewport.ScrollableHeight / 2);
                     }, System.Windows.Threading.DispatcherPriority.Loaded);
                 }
-                controls.Children.Add(Btn("\uE738", "", () => Zoom(factor / 2), "缩小"));
+                var outBtn = Btn("\uE738", "", () => Zoom(factor / 2), "缩小", "Muted"); outBtn.MinHeight = 24; outBtn.Padding = new Thickness(7, 2, 7, 2);
+                var inBtn = Btn("\uE710", "", () => Zoom(factor * 2), "放大", "Muted"); inBtn.MinHeight = 24; inBtn.Padding = new Thickness(7, 2, 7, 2);
+                controls.Children.Add(outBtn);
                 controls.Children.Add(percent);
-                controls.Children.Add(Btn("\uE710", "", () => Zoom(factor * 2), "放大"));
+                controls.Children.Add(inBtn);
                 picture.MouseLeftButtonDown += (_, e) => { if (e.ClickCount == 2) Zoom(factor == 1 ? 2 : 1); };
                 view.Content = panel;
             }
@@ -106,7 +125,7 @@ class Inspector : Border
                     IsUndoEnabled = false
                 };
             }
-            else Message("暂不支持此格式的内容预览");
+            else Message("暂不支持此格式预览");
         }
         catch (OperationCanceledException) { }
         catch (Exception) { if (!token.IsCancellationRequested) Message("无法读取预览，请检查文件或解码器"); }

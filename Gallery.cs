@@ -183,6 +183,12 @@ public sealed class TileImage : Image
     {
         Loaded += (_, _) => Refresh(); Unloaded += (_, _) => Clear();
         DataContextChanged += (_, _) => Refresh();
+        SizeChanged += (_, _) => UpdateClip();
+    }
+    void UpdateClip()
+    {
+        if (ActualWidth > 0 && ActualHeight > 0) Clip = new RectangleGeometry(new Rect(0, 0, ActualWidth, ActualHeight), 6, 6);
+        else Clip = null;
     }
     void Clear() { work?.Cancel(); work = null; Source = null; }
     async void Refresh()
@@ -193,7 +199,7 @@ public sealed class TileImage : Image
         try
         {
             var bmp = await Pictures.Get(item, true, token);
-            if (!token.IsCancellationRequested) Source = bmp;
+            if (!token.IsCancellationRequested) { Source = bmp; UpdateClip(); }
         }
         catch (Exception) {/* Keep the type icon for missing files or unavailable codecs. */}
     }

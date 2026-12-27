@@ -26,10 +26,10 @@ BrandingText "FlowDesk  •  Windows x64"
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_UNPAGE_FINISH
 !insertmacro MUI_LANGUAGE "SimpChinese"
-VIProductVersion "1.0.0.0"
+VIProductVersion "1.1.0.0"
 VIAddVersionKey "FileDescription" "FlowDesk 安装程序"
 VIAddVersionKey "ProductName" "FlowDesk"
-VIAddVersionKey "FileVersion" "1.0.0"
+VIAddVersionKey "FileVersion" "1.1.0"
 VIAddVersionKey "LegalCopyright" "FlowDesk"
 Var CheckMode
 Function .onInit
@@ -55,7 +55,7 @@ Section "FlowDesk 主程序" App
     WriteRegStr HKCU "${APPKEY}" "DisplayName" "FlowDesk"
     WriteRegStr HKCU "${APPKEY}" "DisplayIcon" "$INSTDIR\FlowDesk.exe"
     WriteRegStr HKCU "${APPKEY}" "InstallLocation" "$INSTDIR"
-    WriteRegStr HKCU "${APPKEY}" "DisplayVersion" "1.0.0"
+    WriteRegStr HKCU "${APPKEY}" "DisplayVersion" "1.1.0"
     WriteRegStr HKCU "${APPKEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
     WriteRegDWORD HKCU "${APPKEY}" "NoModify" 1
     WriteRegDWORD HKCU "${APPKEY}" "NoRepair" 1

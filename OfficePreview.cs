@@ -25,10 +25,11 @@ sealed class OfficePreview : DockPanel
     public OfficePreview(string path, string type, CancellationToken token)
     {
         this.path = path; this.type = type; this.token = token;
-        var controls = new DockPanel(); this.Add(controls, Dock.Bottom);
-        prev = controls.Add(Btn("\uE76B", "", () => Show(index - 1), "上一项"), Dock.Left);
-        next = controls.Add(Btn("\uE76C", "", () => Show(index + 1), "下一项"), Dock.Right);
-        title.TextAlignment = TextAlignment.Center; title.TextTrimming = TextTrimming.CharacterEllipsis;
+        var controls = new DockPanel { Margin = new Thickness(0, 8, 0, 0) };
+        this.Add(controls, Dock.Bottom);
+        prev = controls.Add(Btn("\uE76B", "", () => Show(index - 1), "上一项", "Sub"), Dock.Left); prev.MinHeight = 24; prev.Padding = new Thickness(7, 2, 7, 2);
+        next = controls.Add(Btn("\uE76C", "", () => Show(index + 1), "下一项", "Sub"), Dock.Right); next.MinHeight = 24; next.Padding = new Thickness(7, 2, 7, 2);
+        title.TextAlignment = TextAlignment.Center; title.TextTrimming = TextTrimming.CharacterEllipsis; title.Margin = new Thickness(6, 0, 6, 0);
         controls.Add(title); this.Add(body);
         if (type.StartsWith("XLS"))
         {

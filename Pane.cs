@@ -1,6 +1,5 @@
 ﻿using System.Diagnostics;
 using System.Windows.Data;
-using System.Collections.Specialized;
 using System.Windows.Threading;
 
 namespace FlowDesk;
@@ -22,7 +21,11 @@ class Pane : Border
     public string Location => Selected.Path;
     public string[] Paths => tabs.Select(t => t.Path).ToArray();
     readonly TextBox address = new(), filter = new();
-    readonly TextBlock info = Label("", "Sub", 12), empty = Label("", "Sub");
+    readonly StackPanel crumbs = Row();
+    readonly ScrollViewer crumbScroll = new() { HorizontalScrollBarVisibility = ScrollBarVisibility.Hidden, VerticalScrollBarVisibility = ScrollBarVisibility.Disabled };
+    readonly DockPanel crumbHost = new();
+    readonly Border activeDot = new() { Width = 6, Height = 6, CornerRadius = new(3), VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 7, 0) };
+    readonly TextBlock info = Label("", "Muted", 12), empty = Label("", "Muted");
     readonly StackPanel strip = Row();
     readonly ScrollViewer scroll = new() { HorizontalScrollBarVisibility = ScrollBarVisibility.Hidden, VerticalScrollBarVisibility = ScrollBarVisibility.Disabled };
     internal readonly DataGrid grid = new()
@@ -33,21 +36,30 @@ class Pane : Border
         GridLinesVisibility = DataGridGridLinesVisibility.None,
         HeadersVisibility = DataGridHeadersVisibility.Column,
         BorderThickness = new(0),
-        RowHeight = 34,
+        RowHeight = 35,
         CanUserReorderColumns = false,
         CanUserResizeRows = false,
         CanUserAddRows = false,
         CanUserDeleteRows = false,
         CanUserResizeColumns = false,
         SelectionMode = DataGridSelectionMode.Extended,
-        SelectionUnit = DataGridSelectionUnit.FullRow
+        SelectionUnit = DataGridSelectionUnit.FullRow,
+        HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled
     };
     readonly Button back, forward, listButton, tileButton;
-    internal readonly ListBox gallery = new() { SelectionMode = SelectionMode.Extended, BorderThickness = new(0) };
+    internal readonly ListBox gallery = new() { SelectionMode = SelectionMode.Extended, BorderThickness = new(0), Padding = new Thickness(6, 6, 6, 6) };
     internal bool Tiles { get; private set; }
+    bool isActivePane;
     System.Collections.IList Choices => Tiles ? gallery.SelectedItems : grid.SelectedItems;
     internal Entry? Choice => (Tiles ? gallery.SelectedItem : grid.SelectedItem) as Entry;
     internal int ChoiceCount => Choices.Count;
+    internal void SetActiveVisual(bool isActive)
+    {
+        isActivePane = isActive;
+        this.Paint(isActive ? "LineStrong" : "Line", BorderBrushProperty);
+        activeDot.Paint(isActive ? "Accent" : "LineStrong");
+        activeDot.Opacity = isActive ? 1 : 0.45;
+    }
     internal void SetTiles(bool tiles)
     {
         if (Tiles == tiles && gallery.Visibility == (tiles ? Visibility.Visible : Visibility.Collapsed)) return;
@@ -57,8 +69,14 @@ class Pane : Border
         gallery.Visibility = tiles ? Visibility.Visible : Visibility.Collapsed;
         if (tiles) { grid.UnselectAll(); gallery.ItemsSource = grid.ItemsSource; }
         else gallery.ItemsSource = null;
-        (tiles ? tileButton : listButton).Paint("Tint");
-        (tiles ? listButton : tileButton).ClearValue(BackgroundProperty);
+        void StyleView(Button b, bool on)
+        {
+            if (on) b.Paint("Surface"); else b.ClearValue(BackgroundProperty);
+            if (b.Content is StackPanel sp && sp.Children.Count > 0 && sp.Children[0] is TextBlock ic)
+                ic.Paint(on ? "Ink" : "Muted", TextBlock.ForegroundProperty);
+        }
+        StyleView(tileButton, tiles);
+        StyleView(listButton, !tiles);
         if (chosen.Length > 0 && chosen.Length == grid.Items.Count) { if (tiles) gallery.SelectAll(); else grid.SelectAll(); }
         else foreach (var item in chosen) Choices.Add(item);
         if (chosen.Length > 0) { if (tiles) gallery.ScrollIntoView(chosen[0]); else grid.ScrollIntoView(chosen[0]); }
@@ -72,12 +90,89 @@ class Pane : Border
     Point? drag;
     internal void ResizeText(double size)
     {
-        grid.RowHeight = size + 22;
-        grid.Columns[1].Width = 11 * size + 14;
-        grid.Columns[2].Width = 6 * size + 10;
+        grid.RowHeight = size + 20;
+        grid.Columns[1].Width = 10.5 * size + 16;
+        grid.Columns[2].Width = 5.6 * size + 14;
         UpdateColumns();
     }
     void UpdateColumns() => grid.Columns[1].Visibility = grid.ActualWidth < 200 + 17 * host.settings.TextSize ? Visibility.Collapsed : Visibility.Visible;
+    void SetAddressMode(bool editing)
+    {
+        address.Visibility = editing ? Visibility.Visible : Visibility.Collapsed;
+        crumbHost.Visibility = editing ? Visibility.Collapsed : Visibility.Visible;
+        if (editing)
+        {
+            address.Text = Location;
+            address.Focus();
+            address.SelectAll();
+        }
+    }
+    void BuildCrumbs()
+    {
+        crumbs.Children.Clear();
+        string loc = Location;
+        var parts = new List<(string Name, string Target)>();
+        try
+        {
+            if (loc.StartsWith(@"\\"))
+            {
+                var trimmed = loc.TrimStart('\\').Split('\\', StringSplitOptions.RemoveEmptyEntries);
+                if (trimmed.Length >= 2)
+                {
+                    string acc = @"\\" + trimmed[0] + @"\" + trimmed[1];
+                    parts.Add((acc, acc));
+                    for (int i = 2; i < trimmed.Length; i++) { acc = Path.Combine(acc, trimmed[i]); parts.Add((trimmed[i], acc)); }
+                }
+                else parts.Add((loc, loc));
+            }
+            else
+            {
+                string root = Path.GetPathRoot(loc) ?? "";
+                if (root != "") parts.Add((root.TrimEnd('\\'), root));
+                string rest = loc.Length > root.Length ? loc[root.Length..] : "";
+                string acc = root;
+                foreach (var seg in rest.Split('\\', StringSplitOptions.RemoveEmptyEntries))
+                {
+                    acc = Path.Combine(acc, seg);
+                    parts.Add((seg, acc));
+                }
+            }
+        }
+        catch { parts.Add((loc, loc)); }
+        if (parts.Count == 0) parts.Add((loc, loc));
+
+        bool compact = parts.Count > 4;
+        var shown = compact ? new List<(string Name, string Target, bool Ellipsis)> { (parts[0].Name, parts[0].Target, false), ("…", "", true) } : new();
+        if (compact)
+        {
+            for (int i = parts.Count - 3; i < parts.Count; i++) shown.Add((parts[i].Name, parts[i].Target, false));
+        }
+        else
+        {
+            foreach (var p in parts) shown.Add((p.Name, p.Target, false));
+        }
+
+        for (int i = 0; i < shown.Count; i++)
+        {
+            bool last = i == shown.Count - 1;
+            var item = shown[i];
+            if (i > 0)
+            {
+                var sep = Label("/", "Muted", 12);
+                sep.Margin = new Thickness(1, 0, 1, 0); sep.Opacity = 0.6;
+                crumbs.Children.Add(sep);
+            }
+            var label = Label(item.Name, last ? "Ink" : "Sub", 12, last);
+            label.MaxWidth = last ? 180 : 115;
+            label.TextTrimming = TextTrimming.CharacterEllipsis;
+            var btn = new Button { Content = label, ToolTip = item.Ellipsis ? loc : item.Target };
+            btn.SetResourceReference(StyleProperty, "CrumbButton");
+            if (item.Ellipsis) btn.Click += (_, _) => SetAddressMode(true);
+            else { string target = item.Target; btn.Click += (_, _) => Go(target); }
+            crumbs.Children.Add(btn);
+        }
+        Dispatcher.InvokeAsync(() => crumbScroll.ScrollToRightEnd(), DispatcherPriority.Loaded);
+    }
     internal Pane(MainWindow window, int index)
     {
         host = window;
@@ -85,42 +180,90 @@ class Pane : Border
         if (index < s.Tabs.Count) foreach (var path in s.Tabs[index]) tabs.Add(new(path));
         if (tabs.Count == 0) tabs.Add(new(@"C:\"));
         Current = Math.Clamp(s.Selected.ElementAtOrDefault(index), 0, tabs.Count - 1);
-        CornerRadius = new(10); Margin = new(3); BorderThickness = new(1); this.Paint("Card");
+        CornerRadius = new(10); Margin = new(4); BorderThickness = new(1); SnapsToDevicePixels = true; this.Paint("Card").Paint("Line", BorderBrushProperty);
         PreviewMouseDown += (_, _) => host.ActivatePane(this);
         GotKeyboardFocus += (_, _) => { if (host.active != this) host.ActivatePane(this); };
-        var body = new DockPanel { Margin = new Thickness(8) }; Child = body;
-        var header = body.Add(new DockPanel());
-        header.Add(Btn("\uE710", "", () => NewTab(Location), "新建标签页  Ctrl+T"), Dock.Right);
-        tileButton = header.Add(Btn("\uE80A", "", () => SetTiles(true), "缩略图  Ctrl+2"), Dock.Right);
-        listButton = header.Add(Btn("\uE8FD", "", () => SetTiles(false), "详细列表  Ctrl+1"), Dock.Right);
-        scroll.Content = strip; header.Add(scroll);
+
+        var body = new DockPanel(); Child = body;
+
+        // Clean unified top area (no heavy colored band)
+        var headerStack = new StackPanel { Margin = new Thickness(10, 8, 10, 6) };
+        body.Add(headerStack, Dock.Top);
+
+        var tabBar = new DockPanel();
+        var newTab = Btn("\uE710", "", () => NewTab(Location), "新建标签页  Ctrl+T", "Muted");
+        newTab.Padding = new Thickness(6, 4, 6, 4); newTab.MinHeight = 26;
+        tabBar.Add(newTab, Dock.Right);
+        tileButton = Btn("\uE80A", "", () => SetTiles(true), "缩略图  Ctrl+2", "Muted");
+        listButton = Btn("\uE8FD", "", () => SetTiles(false), "详细列表  Ctrl+1", "Muted");
+        listButton.Padding = tileButton.Padding = new Thickness(6, 4, 6, 4);
+        listButton.MinHeight = tileButton.MinHeight = 26;
+        tabBar.Add(tileButton, Dock.Right);
+        tabBar.Add(listButton, Dock.Right);
+        scroll.Content = strip; tabBar.Add(scroll);
         scroll.PreviewMouseWheel += (_, e) => { scroll.ScrollToHorizontalOffset(scroll.HorizontalOffset - e.Delta); e.Handled = true; };
-        var nav = body.Add(new DockPanel { Margin = new Thickness(0, 8, 0, 6) });
-        back = nav.Add(Btn("\uE72B", "", () => Travel(false), "后退  Alt+←"), Dock.Left);
-        forward = nav.Add(Btn("\uE72A", "", () => Travel(true), "前进  Alt+→"), Dock.Left);
-        nav.Add(Btn("\uE74A", "", Up, "上一级  Backspace"), Dock.Left);
-        nav.Add(Btn("\uE72C", "", Reload, "刷新  F5"), Dock.Right);
+        headerStack.Children.Add(tabBar);
+
+        var nav = new DockPanel { Margin = new Thickness(0, 6, 0, 0) };
+        Button NavBtn(string icon, Action click, string tip)
+        {
+            var b = Btn(icon, "", click, tip, "Sub");
+            b.Padding = new Thickness(6, 4, 6, 4); b.MinHeight = 28;
+            return b;
+        }
+        back = nav.Add(NavBtn("\uE72B", () => Travel(false), "后退  Alt+←"), Dock.Left);
+        forward = nav.Add(NavBtn("\uE72A", () => Travel(true), "前进  Alt+→"), Dock.Left);
+        var upBtn = nav.Add(NavBtn("\uE74A", Up, "上一级  Backspace"), Dock.Left); upBtn.Margin = new Thickness(0, 0, 6, 0);
+        var refreshBtn = nav.Add(NavBtn("\uE72C", Reload, "刷新  F5"), Dock.Right); refreshBtn.Margin = new Thickness(6, 0, 0, 0);
+
         address.ToolTip = "输入路径并按 Enter  ·  Ctrl+L";
+        address.Height = 26; address.Visibility = Visibility.Collapsed;
         address.KeyDown += (_, e) =>
         {
-            if (e.Key == Key.Enter) { Go(address.Text); (Tiles ? (Control)gallery : grid).Focus(); e.Handled = true; }
-            if (e.Key == Key.Escape) { address.Text = Location; (Tiles ? (Control)gallery : grid).Focus(); }
+            if (e.Key == Key.Enter) { Go(address.Text); SetAddressMode(false); (Tiles ? (Control)gallery : grid).Focus(); e.Handled = true; }
+            if (e.Key == Key.Escape) { SetAddressMode(false); (Tiles ? (Control)gallery : grid).Focus(); e.Handled = true; }
         };
-        address.LostKeyboardFocus += (_, _) => { address.Text = Location; address.ScrollToHorizontalOffset(address.ExtentWidth); };
-        nav.Add(Box(address, "Base", 6, 3));
-        var footer = new DockPanel { Height = 32, Margin = new Thickness(8, 3, 4, 0) };
-        body.Add(footer, Dock.Bottom);
-        var search = new DockPanel { Width = 148 }; search.Add(Icon("\uE721", "Sub", 13), Dock.Left);
+        address.LostKeyboardFocus += (_, _) => SetAddressMode(false);
+
+        crumbScroll.Content = crumbs;
+        var clickBlank = new Border { Background = Brushes.Transparent, Cursor = Cursors.IBeam, ToolTip = "点击编辑路径  ·  Ctrl+L" };
+        clickBlank.MouseLeftButtonDown += (_, _) => SetAddressMode(true);
+        crumbHost.Add(crumbScroll, Dock.Left);
+        crumbHost.Add(clickBlank);
+
+        var pathSlot = new Grid { Height = 26 };
+        pathSlot.Children.Add(crumbHost);
+        pathSlot.Children.Add(address);
+        nav.Add(InputBox(pathSlot, 6, 1));
+        headerStack.Children.Add(nav);
+
+        // Minimal hairline footer
+        var footerDock = new DockPanel { Height = 28 };
+        var search = new DockPanel { Width = 152 };
+        var searchIcon = Icon("\uE721", "Muted", 11.5); searchIcon.Margin = new Thickness(1, 0, 4, 0);
+        search.Add(searchIcon, Dock.Left);
         var input = search.Add(new Grid());
-        var hint = Label(" 筛选当前目录", "Sub", 12); hint.IsHitTestVisible = false;
+        var hint = Label("筛选", "Muted", 12); hint.IsHitTestVisible = false; hint.Margin = new Thickness(4, 0, 0, 0);
+        filter.Height = 22;
         input.Children.Add(hint); input.Children.Add(filter);
-        footer.Add(Box(search, "Base", 6, 5), Dock.Right); footer.Add(info);
+        var searchBox = InputBox(search, 6, 1); searchBox.VerticalAlignment = VerticalAlignment.Center;
+        footerDock.Add(searchBox, Dock.Right);
+        footerDock.Add(info);
+        var footerBorder = new Border
+        {
+            Child = footerDock,
+            BorderThickness = new Thickness(0, 1, 0, 0),
+            Padding = new Thickness(12, 5, 10, 5),
+            SnapsToDevicePixels = true
+        }.Paint("Line", BorderBrushProperty);
+        body.Add(footerBorder, Dock.Bottom);
         filter.TextChanged += (_, _) =>
         {
             Selected.Query = filter.Text; hint.Visibility = filter.Text == "" ? Visibility.Visible : Visibility.Hidden;
             if (source != null) Show(true);
         };
         filter.KeyDown += (_, e) => { if (e.Key == Key.Escape) { filter.Clear(); (Tiles ? (Control)gallery : grid).Focus(); } };
+
         var center = body.Add(new Grid()); center.Children.Add(grid.Paint("Card"));
         gallery.ItemsPanel = (ItemsPanelTemplate)FindResource("Tiles");
         gallery.ItemContainerStyle = (Style)FindResource("TileStyle");
@@ -130,11 +273,13 @@ class Pane : Border
         center.Children.Add(gallery.Paint("Card"));
         SetTiles(s.Gallery.ElementAtOrDefault(index));
         empty.HorizontalAlignment = HorizontalAlignment.Center; empty.IsHitTestVisible = false; empty.TextWrapping = TextWrapping.Wrap;
-        empty.Margin = new Thickness(20, 32, 20, 0); center.Children.Add(empty);
+        empty.Margin = new Thickness(20, 44, 20, 0); center.Children.Add(empty);
         VirtualizingPanel.SetIsVirtualizing(grid, true); VirtualizingPanel.SetVirtualizationMode(grid, VirtualizationMode.Recycling);
         grid.Columns.Add(new DataGridTemplateColumn { CellTemplate = (DataTemplate)FindResource("NameCell"), Width = new DataGridLength(1, DataGridLengthUnitType.Star), MinWidth = 100, CanUserSort = true, SortMemberPath = "Name" });
-        grid.Columns.Add(new DataGridTextColumn { Binding = new Binding("Modified") { StringFormat = "yyyy-MM-dd HH:mm" }, Width = 146 });
-        grid.Columns.Add(new DataGridTextColumn { Binding = new Binding("Size"), Width = 88 });
+        grid.Columns.Add(new DataGridTextColumn { Binding = new Binding("Modified") { StringFormat = "yyyy-MM-dd HH:mm" }, ElementStyle = (Style)FindResource("MutedCell"), Width = 148 });
+        var sizeHeader = new Style(typeof(System.Windows.Controls.Primitives.DataGridColumnHeader), (Style)FindResource(typeof(System.Windows.Controls.Primitives.DataGridColumnHeader)));
+        sizeHeader.Setters.Add(new Setter(Control.HorizontalContentAlignmentProperty, HorizontalAlignment.Right));
+        grid.Columns.Add(new DataGridTextColumn { Binding = new Binding("Size"), ElementStyle = (Style)FindResource("SizeCell"), HeaderStyle = sizeHeader, Width = 88 });
         grid.SizeChanged += (_, _) => UpdateColumns();
         grid.Sorting += (_, e) =>
         {
@@ -161,11 +306,15 @@ class Pane : Border
         {
             var m = new MenuItem { Header = title }; m.Click += (_, _) => a(); view.ContextMenu.Items.Add(m);
         }
+        void Sep() => view.ContextMenu.Items.Add(new Separator());
         Item("打开", Open); Item("在新标签页打开", () => { if (Choice is Entry { Folder: true } f) NewTab(f.Path); });
-        Item("预览", () => host.TogglePreview(true)); Item("批量重命名", Batch);
-        Item("复制路径", () => { if (PathsSelected.Length > 0) try { Clipboard.SetText(string.Join(Environment.NewLine, PathsSelected)); } catch (Exception e) { Error(e); } });
+        Item("预览", () => host.TogglePreview(true));
+        Sep();
         Item("剪切", () => Copy(true)); Item("复制", () => Copy(false)); Item("粘贴", Paste);
-        Item("新建文件夹", () => Edit(true)); Item("重命名", () => Edit(false)); Item("删除", Delete);
+        Item("复制路径", () => { if (PathsSelected.Length > 0) try { Clipboard.SetText(string.Join(Environment.NewLine, PathsSelected)); } catch (Exception e) { Error(e); } });
+        Sep();
+        Item("新建文件夹", () => Edit(true)); Item("重命名", () => Edit(false)); Item("批量重命名", Batch); Item("删除", Delete);
+        Sep();
         Item("在资源管理器中打开", Explore);
         view.PreviewMouseLeftButtonDown += (_, e) => drag = RowAt(e.OriginalSource) != null ? e.GetPosition(view) : null;
         view.PreviewMouseMove += (_, e) =>
@@ -193,18 +342,44 @@ class Pane : Border
     Entry? RowAt(object obj) => obj is DependencyObject d ? (ItemsControl.ContainerFromElement(Tiles ? (ItemsControl)gallery : grid, d) as FrameworkElement)?.DataContext as Entry : null;
     void Tabs()
     {
+        if (activeDot.Parent is Panel prevParent) prevParent.Children.Remove(activeDot);
         strip.Children.Clear();
         for (int i = 0; i < tabs.Count; i++)
         {
-            int k = i; var r = Row();
-            var b = Btn("\uE838", Short(tabs[i].Path), () => Switch(k), tabs[i].Path, i == Current ? "Accent" : "Sub");
-            b.MaxWidth = 150; r.Children.Add(b);
-            if (tabs.Count > 1) r.Children.Add(Btn("\uE711", "", () => CloseTab(k), "关闭标签  Ctrl+W", "Sub"));
-            var box = Box(r, i == Current ? "Tint" : "Card", 6); strip.Children.Add(box);
-            if (i == Current) box.Loaded += (_, _) => box.BringIntoView();
+            int k = i; bool active = i == Current;
+            var dock = new DockPanel();
+            if (tabs.Count > 1)
+            {
+                var close = Btn("\uE711", "", () => CloseTab(k), "关闭标签  Ctrl+W", "Muted");
+                close.Padding = new Thickness(4, 2, 6, 2); close.MinHeight = 22;
+                if (close.Content is StackPanel csp && csp.Children.Count > 0 && csp.Children[0] is TextBlock x) x.FontSize = 9.5;
+                dock.Add(close, Dock.Right);
+            }
+            var tabContent = new DockPanel();
+            if (active) tabContent.Add(activeDot, Dock.Left);
+            var text = Label(Short(tabs[i].Path), active ? "Ink" : "Sub", 12, active);
+            text.TextTrimming = TextTrimming.CharacterEllipsis;
+            tabContent.Add(text);
+            var b = new Button
+            {
+                Content = tabContent,
+                ToolTip = tabs[i].Path,
+                Padding = new Thickness(9, 4, tabs.Count > 1 ? 4 : 10, 4),
+                MinHeight = 26,
+                HorizontalContentAlignment = HorizontalAlignment.Stretch
+            };
+            b.Click += (_, _) => Switch(k);
+            dock.Add(b);
+            var box = Box(dock, "Surface", 6, 0);
+            if (!active) box.Background = Brushes.Transparent;
+            box.MaxWidth = 172; box.Margin = new Thickness(0, 0, 4, 0);
+            strip.Children.Add(box);
+            if (active) box.Loaded += (_, _) => box.BringIntoView();
         }
+        SetActiveVisual(isActivePane);
         back.IsEnabled = Selected.Back.Count > 0; forward.IsEnabled = Selected.Forward.Count > 0;
-        address.Text = Location; address.CaretIndex = Location.Length; Dispatcher.InvokeAsync(() => address.ScrollToHorizontalOffset(address.ExtentWidth), DispatcherPriority.Loaded);
+        address.Text = Location;
+        BuildCrumbs();
         if (host.active == this) host.ActivatePane(this);
     }
     void Switch(int i) { Current = i; Reload(); }
@@ -215,7 +390,7 @@ class Pane : Border
         if (tabs.Count <= 1) return;
         tabs.RemoveAt(i); Switch(Math.Min(i < Current ? Current - 1 : Current, tabs.Count - 1));
     }
-    public void Address() { address.Focus(); address.SelectAll(); }
+    public void Address() => SetAddressMode(true);
     public void Find() { filter.Focus(); filter.SelectAll(); }
     void Up() { if (Directory.GetParent(Location) is { } p) Go(p.FullName); }
     public void Go(string path)
@@ -290,7 +465,7 @@ class Pane : Border
         }
         catch (OperationCanceledException) { }
     }
-    void Count() { if (host.active == this) host.UpdatePreview(); info.Text = Choices.Count > 0 ? $"已选 {Choices.Count} / {grid.Items.Count} 项" : $"{grid.Items.Count:N0} 项"; }
+    void Count() { if (host.active == this) host.UpdatePreview(); info.Text = Choices.Count > 0 ? $"已选 {Choices.Count} / {grid.Items.Count}" : $"{grid.Items.Count:N0} 项"; }
     string[] PathsSelected => Choices.Cast<Entry>().Select(i => i.Path).ToArray();
     static void Launch(string path) { try { Process.Start(new ProcessStartInfo(path) { UseShellExecute = true }); } catch (Exception e) { Error(e); } }
     public void Explore() => Launch(Location);
@@ -339,14 +514,17 @@ class Pane : Border
             SizeToContent = SizeToContent.Height,
             ResizeMode = ResizeMode.NoResize,
             WindowStartupLocation = WindowStartupLocation.CenterOwner,
-            ShowInTaskbar = false
+            ShowInTaskbar = false,
+            FontFamily = host.FontFamily
         };
-        var stack = new StackPanel { Margin = new Thickness(16) }; dialog.Content = stack; dialog.Paint("Card");
-        var field = new TextBox { Text = create ? "新建文件夹" : file!.Name, Height = 34 };
-        stack.Children.Add(Box(field, "Base", 5, 3));
-        var controls = Row(); controls.HorizontalAlignment = HorizontalAlignment.Right; controls.Margin = new Thickness(0, 14, 0, 0); stack.Children.Add(controls);
-        var cancel = Btn("", "取消", () => dialog.DialogResult = false); cancel.IsCancel = true; controls.Children.Add(cancel);
-        var ok = Btn("", "确定", () => dialog.DialogResult = true); ok.IsDefault = true; controls.Children.Add(ok.Paint("Tint"));
+        dialog.SourceInitialized += (_, _) => ApplyWindowChromeNative(dialog, host.settings.Dark);
+        var stack = new StackPanel { Margin = new Thickness(20, 18, 20, 18) }; dialog.Content = stack; dialog.Paint("Card");
+        var field = new TextBox { Text = create ? "新建文件夹" : file!.Name, Height = 32 };
+        var fieldBox = InputBox(field, 8, 2); fieldBox.BorderBrush = (Brush)Application.Current.Resources["Line"];
+        stack.Children.Add(fieldBox);
+        var controls = Row(); controls.HorizontalAlignment = HorizontalAlignment.Right; controls.Margin = new Thickness(0, 16, 0, 0); stack.Children.Add(controls);
+        var cancel = Btn("", "取消", () => dialog.DialogResult = false, "", "Sub"); cancel.IsCancel = true; cancel.Margin = new Thickness(0, 0, 8, 0); controls.Children.Add(cancel);
+        var ok = PrimaryBtn("", "确定", () => dialog.DialogResult = true); ok.IsDefault = true; controls.Children.Add(ok);
         field.Focus(); field.Select(0, !create && !file!.Folder ? Path.GetFileNameWithoutExtension(file.Name).Length : field.Text.Length);
         if (dialog.ShowDialog() != true) return;
         try
@@ -379,5 +557,3 @@ class Pane : Border
         e.Handled = true;
     }
 }
-
-

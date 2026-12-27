@@ -8,6 +8,7 @@ record RenameStep(Entry Item, string Name, string Problem)
     public bool Changed => Original != Name;
     public string Target => Path.Combine(Path.GetDirectoryName(Item.Path)!, Name);
     public string State => Problem != "" ? Problem : Changed ? "待修改" : "保持原名";
+    public string Kind => Problem != "" ? "Error" : Changed ? "Ready" : "Same";
 }
 record RenameRule(string Pattern, string Find, string Replace, int Start)
 {
@@ -77,46 +78,69 @@ class RenameWindow : Window
         HeadersVisibility = DataGridHeadersVisibility.Column,
         GridLinesVisibility = DataGridGridLinesVisibility.None,
         BorderThickness = new(0),
-        RowHeight = 34,
-        CanUserSortColumns = false
+        RowHeight = 35,
+        CanUserSortColumns = false,
+        HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled
     };
     readonly Button apply;
-    readonly TextBlock summary = Label("", "Sub");
+    readonly TextBlock summary = Label("", "Muted", 12);
     readonly Entry[] items;
     CancellationTokenSource? updating;
     RenameStep[] plan = [];
     bool working;
     internal RenameWindow(MainWindow host, Entry[] entries)
     {
-        items = entries; Owner = host; Title = "FlowDesk   ·   批量重命名"; Width = 760; Height = 560; MinWidth = 620; MinHeight = 440;
-        WindowStartupLocation = WindowStartupLocation.CenterOwner; ShowInTaskbar = false; this.Paint("Base");
-        var body = new DockPanel { Margin = new(22) }; Content = Box(body, "Base", 0);
-        body.Add(Label("批量重命名", "Ink", 20, true));
-        var description = body.Add(Label("{name} 代表原名，{n} 按显示顺序编号，例如 001。自动保留扩展名。", "Sub"));
-        description.Margin = new(0, 8, 0, 14);
+        items = entries; Owner = host; Title = "批量重命名"; Width = 740; Height = 540; MinWidth = 600; MinHeight = 420;
+        WindowStartupLocation = WindowStartupLocation.CenterOwner; ShowInTaskbar = false; FontFamily = host.FontFamily;
+        TextOptions.SetTextFormattingMode(this, TextFormattingMode.Display);
+        this.Paint("Card");
+        SourceInitialized += (_, _) => ApplyWindowChromeNative(this, host.settings.Dark);
+        var body = new DockPanel { Margin = new(24, 20, 24, 20) }; Content = body;
+
+        body.Add(Label("批量重命名", "Ink", 16, true));
+        var desc = body.Add(Label("{name} 代表原名，{n} 按顺序编号（如 001），自动保留扩展名。", "Muted", 12));
+        desc.Margin = new(0, 6, 0, 18);
+
         var fields = new Grid(); body.Add(fields);
-        void Field(string title, TextBox input, int weight)
+        void Field(string title, TextBox input, int weight, bool last = false)
         {
             int col = fields.ColumnDefinitions.Count;
             fields.ColumnDefinitions.Add(new() { Width = new GridLength(weight, GridUnitType.Star) });
-            var block = new StackPanel { Margin = new(0, 0, 10, 14) };
+            var block = new StackPanel { Margin = new(0, 0, last ? 0 : 10, 14) };
             block.Children.Add(Label(title, "Sub", 12)); input.Height = 30; input.MaxLength = 255;
-            var box = Box(input, "Card", 7, 3); box.Margin = new(0, 5, 0, 0); block.Children.Add(box);
+            var box = InputBox(input, 8, 2); box.Margin = new(0, 5, 0, 0); block.Children.Add(box);
             Grid.SetColumn(block, col); fields.Children.Add(block);
             input.TextChanged += (_, _) => Update();
         }
-        Field("命名格式", pattern, 3); Field("查找原名中的文字", find, 2); Field("替换为", replace, 2); Field("起始值", start, 1);
-        var footer = body.Add(new DockPanel { Margin = new(0, 14, 0, 0) }, Dock.Bottom);
-        apply = footer.Add(Btn("\uE73E", "应用修改", Apply, "确认批量重命名", "Accent").Paint("Tint"), Dock.Right); apply.IsEnabled = false;
-        footer.Add(Btn("", "取消", () => { if (!working) Close(); }), Dock.Right); footer.Add(summary);
-        void Column(string title, string property, int scale)
+        Field("命名格式", pattern, 3); Field("查找", find, 2); Field("替换为", replace, 2); Field("起始值", start, 1, true);
+
+        var footer = body.Add(new DockPanel { Margin = new(0, 16, 0, 0) }, Dock.Bottom);
+        apply = footer.Add(PrimaryBtn("", "应用修改", Apply, "确认批量重命名"), Dock.Right);
+        apply.Padding = new Thickness(16, 6, 16, 6); apply.IsEnabled = false;
+        var cancel = footer.Add(Btn("", "取消", () => { if (!working) Close(); }, "", "Sub"), Dock.Right);
+        cancel.Margin = new Thickness(0, 0, 8, 0); cancel.Padding = new Thickness(14, 6, 14, 6);
+        footer.Add(summary);
+
+        void Column(string title, string property, int scale, bool state = false)
         {
-            var style = new Style(typeof(TextBlock)); style.Setters.Add(new Setter(TextBlock.TextTrimmingProperty, TextTrimming.CharacterEllipsis));
+            var style = new Style(typeof(TextBlock));
+            style.Setters.Add(new Setter(TextBlock.TextTrimmingProperty, TextTrimming.CharacterEllipsis));
             style.Setters.Add(new Setter(ToolTipProperty, new Binding(property)));
+            style.Setters.Add(new Setter(VerticalAlignmentProperty, VerticalAlignment.Center));
+            if (state)
+            {
+                var ready = new DataTrigger { Binding = new Binding("Kind"), Value = "Ready" };
+                ready.Setters.Add(new Setter(TextBlock.ForegroundProperty, new DynamicResourceExtension("Accent")));
+                var err = new DataTrigger { Binding = new Binding("Kind"), Value = "Error" };
+                err.Setters.Add(new Setter(TextBlock.ForegroundProperty, new DynamicResourceExtension("Danger")));
+                var same = new DataTrigger { Binding = new Binding("Kind"), Value = "Same" };
+                same.Setters.Add(new Setter(TextBlock.ForegroundProperty, new DynamicResourceExtension("Muted")));
+                style.Triggers.Add(ready); style.Triggers.Add(err); style.Triggers.Add(same);
+            }
             table.Columns.Add(new DataGridTextColumn { Header = title, Binding = new Binding(property), ElementStyle = style, Width = new DataGridLength(scale, DataGridLengthUnitType.Star) });
         }
-        Column("原名称", "Original", 3); Column("新名称", "Name", 3); Column("状态", "State", 2);
-        body.Add(Box(table.Paint("Card"), "Card", 10, 6));
+        Column("原名称", "Original", 3); Column("新名称", "Name", 3); Column("状态", "State", 2, true);
+        body.Add(Box(table.Paint("Card"), "Card", 8, 2, "Line"));
         Closing += (_, e) => { if (working) e.Cancel = true; else updating?.Cancel(); };
         Loaded += (_, _) => Update();
     }
