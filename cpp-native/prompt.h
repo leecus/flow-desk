@@ -105,18 +105,45 @@ private:
         InvalidateRect(window, nullptr, FALSE);
     }
 
-    void Rounded(HDC dc, RECT r, D2D1_COLOR_F fill, D2D1_COLOR_F line, int radius) const {
-        const int state = SaveDC(dc);
-        auto pen = CreatePen(PS_SOLID, std::max(1, Px(1)), ToColorRef(line));
-        SelectObject(dc, pen);
+    Microsoft::WRL::ComPtr<ID2D1Factory> factory;
+    Microsoft::WRL::ComPtr<ID2D1DCRenderTarget> target;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brush;
+
+    void Rounded(HDC dc, RECT r, D2D1_COLOR_F fill, D2D1_COLOR_F line, int radius) {
+        if (!factory) D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, factory.GetAddressOf());
+        if (factory && !target) {
+            auto props = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), 96, 96);
+            factory->CreateDCRenderTarget(&props, &target);
+        }
+        if (target && !brush) target->CreateSolidColorBrush(fill, &brush);
+        if (target && brush && SUCCEEDED(target->BindDC(dc, &r))) {
+            float w = float(r.right - r.left), h = float(r.bottom - r.top);
+            float stroke = std::max(1.f, dpi / 96.f), inset = stroke / 2;
+            float rad = std::min(float(Px(radius)), (std::min(w, h) - stroke) / 2);
+            auto shape = D2D1::RoundedRect(D2D1::RectF(inset, inset, w - inset, h - inset), rad, rad);
+            target->BeginDraw();
+            target->Clear(palette.card);
+            target->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            brush->SetColor(fill);
+            target->FillRoundedRectangle(shape, brush.Get());
+            brush->SetColor(line);
+            target->DrawRoundedRectangle(shape, brush.Get(), stroke);
+            if (SUCCEEDED(target->EndDraw())) return;
+            brush.Reset();
+            target.Reset();
+        }
+        // Keep the controls legible if the graphics device is unavailable.
+        int saved = SaveDC(dc);
+        SelectObject(dc, GetStockObject(DC_PEN));
         SelectObject(dc, GetStockObject(DC_BRUSH));
+        SetDCPenColor(dc, ToColorRef(line));
         SetDCBrushColor(dc, ToColorRef(fill));
         RoundRect(dc, r.left, r.top, r.right, r.bottom, Px(2 * radius), Px(2 * radius));
-        RestoreDC(dc, state);
-        DeleteObject(pen);
+        RestoreDC(dc, saved);
     }
 
-    void DrawButton(const DRAWITEMSTRUCT& item) const {
+    void DrawButton(const DRAWITEMSTRUCT& item) {
         HDC dc = item.hDC;
         const int state = SaveDC(dc);
         RECT r = item.rcItem;

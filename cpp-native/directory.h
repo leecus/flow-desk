@@ -1,6 +1,7 @@
 #pragma once
 #include "fs_ops.h"
 #include <array>
+#include <chrono>
 #include <numeric>
 #include <optional>
 #include <utility>
@@ -26,6 +27,10 @@ struct DirectoryView {
     std::shared_ptr<const Order> visible;
     SortSpec sort;
     std::wstring query;
+    std::shared_ptr<const std::vector<std::wstring>> parents;
+    bool recursive() const { return parents != nullptr; }
+    bool partial = false;
+    bool skipped = false;
 
     size_t size() const { return visible ? visible->size() : 0; }
     bool empty() const { return size() == 0; }
@@ -69,12 +74,13 @@ inline bool FilterAndSort(DirectoryView& view, const std::wstring& query, SortSp
         view.sort = sort;
     }
     view.visible = view.order;
-    if (!query.empty()) {
+    if (!query.empty() && !view.recursive()) {
         auto matches = std::make_shared<Order>();
+        const NameFilter filter(query);
         matches->reserve(view.order->size());
         for (EntryId i : *view.order) {
             if (cancel.stop_requested()) return false;
-            if (ContainsICase(source[i].name, query)) matches->push_back(i);
+            if (filter.Matches(source[i].name)) matches->push_back(i);
         }
         view.visible = std::move(matches);
     }
@@ -117,13 +123,15 @@ public:
         Reset(pane);
     }
     void Request(int pane, const std::wstring& path, const DirectoryView& view,
-                 const std::wstring& query, SortSpec sort) {
+                 const std::wstring& query, SortSpec sort, bool descend = false) {
         std::lock_guard lock(mutex_);
         if (stopping_) return;
         Reset(pane);
         auto& slot = slots_[pane];
         slot.stop = std::stop_source{};
-        pending_.push_back({pane, path, query, sort, view, slot.stop.get_token()});
+        bool deep = descend && !query.empty();
+        bool reuse = view.recursive() == deep && (!deep || (view.query == query && !view.partial));
+        pending_.push_back({pane, path, query, sort, reuse ? view : DirectoryView{}, slot.stop.get_token(), deep});
         cv_.notify_one();
     }
     void RefreshDrives() { Request(Drives, {}, {}, {}, {}); }
@@ -139,6 +147,7 @@ private:
         SortSpec sort;
         DirectoryView view;
         std::stop_token cancel;
+        bool deep;
     };
     struct Slot {
         std::stop_source stop;
@@ -149,6 +158,47 @@ private:
         slot.stop.request_stop();
         slot.ready.reset();
         std::erase_if(pending_, [pane](const Job& j) { return j.pane == pane; });
+    }
+    void SearchTree(Job& job, DirectoryResult& result) {
+        using Clock = std::chrono::steady_clock;
+        std::vector<std::wstring> pending{job.path};
+        auto matches = std::make_shared<Entries>();
+        auto parents = std::make_shared<std::vector<std::wstring>>();
+        const NameFilter filter(job.query);
+        Entries batch;
+        auto next = Clock::now() + std::chrono::milliseconds(400);
+        size_t reported = 0;
+        while (!pending.empty() && !job.cancel.stop_requested()) {
+            auto path = std::move(pending.back());
+            pending.pop_back();
+            std::wstring error;
+            if (!ReadDirectory(path, batch, error, job.cancel, &filter, &pending)) {
+                if (path == job.path) { result.error = std::move(error); return; }
+                job.view.skipped = true;
+                continue;
+            }
+            if (!batch.empty() && path != job.path) {
+                parents->push_back(std::move(path));
+                for (auto& file : batch) file.parentIndex = (uint32_t)parents->size();
+            }
+            matches->insert(matches->end(), std::make_move_iterator(batch.begin()), std::make_move_iterator(batch.end()));
+            // Publish bounded immutable snapshots; never share a growing vector with the UI.
+            if (matches->size() > reported && matches->size() <= 4096 && Clock::now() >= next) {
+                DirectoryResult interim;
+                interim.view.source = std::make_shared<Entries>(*matches);
+                interim.view.parents = std::make_shared<std::vector<std::wstring>>(*parents);
+                interim.view.partial = true;
+                if (!FilterAndSort(interim.view, job.query, job.sort, job.cancel)) return;
+                std::lock_guard lock(mutex_);
+                if (job.cancel.stop_requested()) return;
+                slots_[job.pane].ready = std::move(interim);
+                PostMessageW(window_, WM_APP_DIRECTORY_READY, job.pane, 0);
+                reported = matches->size();
+                next = Clock::now() + std::chrono::seconds(1);
+            }
+        }
+        job.view.source = std::move(matches);
+        job.view.parents = std::move(parents);
     }
     void Loop() {
         SetThreadErrorMode(SEM_FAILCRITICALERRORS, nullptr);
@@ -166,7 +216,8 @@ private:
                 if (job.pane == Drives) {
                     result.drives = GetDrives();
                 } else {
-                    if (!job.view.source) {
+                    if (!job.view.source && job.deep) SearchTree(job, result);
+                    else if (!job.view.source) {
                         auto entries = std::make_shared<Entries>();
                         if (ReadDirectory(job.path, *entries, result.error, job.cancel))
                             job.view.source = std::move(entries);

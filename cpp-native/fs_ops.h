@@ -43,6 +43,45 @@ inline bool ContainsICase(const std::wstring& hay, const std::wstring& needle) {
                              needle.data(), (int)needle.size(), TRUE) >= 0;
 }
 
+// Plain text is a substring. Wildcards match the whole leaf name.
+// Only the last star needs a retry position. No recursion or per-name allocation.
+class NameFilter {
+    std::wstring pattern;
+    bool wildcard;
+    static size_t Next(const std::wstring& s, size_t i) {
+        return i + (IS_HIGH_SURROGATE(s[i]) && i + 1 < s.size() && IS_LOW_SURROGATE(s[i+1]) ? 2 : 1);
+    }
+public:
+    explicit NameFilter(const std::wstring& query)
+        : pattern(query), wildcard(query.find_first_of(L"*?") != std::wstring::npos) {}
+
+    bool Matches(const std::wstring& name) const {
+        if (!wildcard) return ContainsICase(name, pattern);
+        size_t i = 0, j = 0, resume = std::wstring::npos, retry = 0;
+        while (i < name.size()) {
+            if (j < pattern.size()) {
+                if (pattern[j] == L'*') {
+                    resume = ++j;
+                    retry = i;
+                    if (j == pattern.size()) return true;
+                    continue;
+                }
+                const size_t ni = Next(name, i), nj = Next(pattern, j);
+                if (pattern[j] == L'?' || CompareStringOrdinal(name.data() + i, int(ni - i),
+                        pattern.data() + j, int(nj - j), TRUE) == CSTR_EQUAL) {
+                    i = ni;
+                    j = nj;
+                    continue;
+                }
+            }
+            if (resume == std::wstring::npos) return false;
+            i = retry = Next(name, retry);
+            j = resume;
+        }
+        return pattern.find_first_not_of(L'*', j) == std::wstring::npos;
+    }
+};
+
 inline bool EqualsICase(const std::wstring& a, const std::wstring& b) {
     return _wcsicmp(a.c_str(), b.c_str()) == 0;
 }
@@ -158,6 +197,7 @@ struct Entry {
     std::wstring ext;
     bool folder = false;
     FileKind kind = FileKind::Generic;
+    uint32_t parentIndex = 0; // Zero denotes the pane's own directory.
     uint64_t bytes = 0;
     uint64_t modKey = 0;
     std::wstring SizeText() const { return folder ? L"—" : FormatSize(bytes); }
@@ -166,7 +206,8 @@ struct Entry {
     }
 };
 
-inline bool ReadDirectory(const std::wstring& dir, std::vector<Entry>& out, std::wstring& err, std::stop_token cancel = {}) {
+inline bool ReadDirectory(const std::wstring& dir, std::vector<Entry>& out, std::wstring& err, std::stop_token cancel = {},
+                          const NameFilter* query = nullptr, std::vector<std::wstring>* pending = nullptr) {
     out.clear();
     err.clear();
     std::wstring pattern = JoinPath(dir, L"*");
@@ -189,6 +230,9 @@ inline bool ReadDirectory(const std::wstring& dir, std::vector<Entry>& out, std:
         Entry e;
         e.name = fd.cFileName;
         e.folder = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        if (pending && e.folder && !(fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
+            pending->push_back(JoinPath(dir, e.name));
+        if (query && !query->Matches(e.name)) continue;
         e.ext = e.folder ? L"" : GetExtLower(e.name);
         e.bytes = e.folder ? 0 : (((uint64_t)fd.nFileSizeHigh << 32) | fd.nFileSizeLow);
         e.modKey = (((uint64_t)fd.ftLastWriteTime.dwHighDateTime << 32) | fd.ftLastWriteTime.dwLowDateTime);

@@ -25,7 +25,7 @@ struct Fixtures {
     }
     ~Fixtures() {
         std::error_code ignored;
-        for (const auto& path : files) fs::remove(path, ignored);
+        for (auto it = files.rbegin(); it != files.rend(); ++it) fs::remove(*it, ignored);
         fs::remove(root, ignored);
     }
     fs::path Add(const std::wstring& name) {
@@ -53,6 +53,86 @@ struct Fixtures {
         return path;
     }
 };
+
+void TestSearchAndGif(App& app) {
+    Fixtures f;
+    fs::create_directory(f.Add(L"甲"));
+    fs::create_directory(f.Add(L"甲\\乙"));
+    const auto root = f.Add(L"sample.txt");
+    const auto nested = f.Add(L"甲\\乙\\sample.txt");
+    std::ofstream(root) << "root";
+    std::ofstream(nested) << "nested";
+    // 2x1 screen with independently positioned red/green pixels, restore-previous
+    // and clear-background disposal. Each frame has its own delay.
+    const auto gifPath = f.Add(L"甲\\乙\\动画.GIF");
+    const uint8_t data[] = {
+        'G','I','F','8','9','a',2,0,1,0,128,0,0,255,0,0,0,255,0,
+        33,249,4,4,5,0,0,0,44,0,0,0,0,1,0,1,0,0,2,2,68,1,0,
+        33,249,4,12,7,0,0,0,44,1,0,0,0,1,0,1,0,0,2,2,76,1,0,
+        33,249,4,8,8,0,0,0,44,0,0,0,0,1,0,1,0,0,2,2,76,1,0,
+        33,249,4,4,9,0,0,0,44,1,0,0,0,1,0,1,0,0,2,2,68,1,0,59
+    };
+    std::ofstream(gifPath, std::ios::binary).write((const char*)data, sizeof(data));
+    {
+        GifPreview gif;
+        auto wic = app.wicFactory.Get();
+        Check(gif.Open(wic, gifPath.wstring()), "GIF open");
+        DecodedImage frame;
+        UINT delay = 0;
+        Check(gif.Next(wic, frame, delay) && delay == 50 && frame.width == 2 && frame.bgra[2] == 255 && !frame.bgra[7], "GIF first patch");
+        Check(gif.Next(wic, frame, delay) && delay == 70 && frame.bgra[2] && frame.bgra[5], "GIF composite");
+        Check(gif.Next(wic, frame, delay) && delay == 80 && frame.bgra[1] && !frame.bgra[7], "GIF restore previous");
+        Check(gif.Next(wic, frame, delay) && delay == 90 && !frame.bgra[3] && frame.bgra[6], "GIF clear background");
+        Check(gif.Next(wic, frame, delay) && delay == 50 && frame.bgra[2] && !frame.bgra[7], "GIF loop");
+    }
+    app.SetLayout(1);
+    app.NavigatePane(0, f.root.wstring());
+    app.FilterChanged(0, L"SAMPLE", true);
+    app.WaitForSnapshot();
+    auto& tab = app.panes[0].tab();
+    Check(tab.view.size() == 1 && tab.PathFor(tab.view[0]) == root.wstring(), "local search");
+    app.Paint();
+    Check(std::count_if(app.hits.begin(), app.hits.end(), [](auto& h){ return h.kind == HitKind::CmdNew; }) == 1, "toolbar create folder");
+    Check(NameFilter(L"*.JpG").Matches(L"照片.jpg") && !NameFilter(L"*.jpg").Matches(L"图.jpg.tmp"), "whole wildcard");
+    Check(NameFilter(L"报告?.pdf").Matches(L"报告😀.pdf") && !NameFilter(L"报告?.pdf").Matches(L"报告12.pdf")
+          && !NameFilter(L"报告?.pdf").Matches(L"报告.pdf"), "single Unicode character");
+    Check(NameFilter(L"a**b*c").Matches(L"abbc") && NameFilter(L"*").Matches(L"README")
+          && !NameFilter(L"a*b*c").Matches(L"ac"), "star retries");
+    app.FilterChanged(0, L"s?m*.TXT", true);
+    app.WaitForSnapshot();
+    Check(tab.view.size() == 1 && tab.PathFor(tab.view[0]) == root.wstring(), "local wildcard");
+    app.SetSearchScope(0, true);
+    app.WaitForSnapshot();
+    Check(tab.view.size() == 2 && tab.PathFor(tab.view[1]) == nested.wstring(), "recursive search with duplicate names");
+    tab.Select(1);
+    app.showPreview = true;
+    app.UpdatePreview();
+    app.WaitForSnapshot();
+    Check(app.previewText == L"nested" && app.SelectedPaths(0).front() == nested.wstring(), "recursive preview and file operations");
+    app.FilterChanged(0, L"sample", true);
+    app.FilterChanged(0, L"动?.gif", true);
+    app.WaitForSnapshot();
+    Check(tab.view.size() == 1 && tab.PathFor(tab.view[0]) == gifPath.wstring(), "replace recursive query");
+    tab.Select(0);
+    app.UpdatePreview();
+    app.WaitForSnapshot();
+    Check(!app.previewFailed && app.previewPixels.width == 2 && app.previewPixels.bgra[2], "GIF in inspector");
+    app.Paint();
+    Check(app.previewBitmap != nullptr, "GIF upload");
+    SendMessageW(app.hwnd, WM_TIMER, GIF_TIMER, 0);
+    MSG msg{};
+    const auto until = GetTickCount64() + 3000;
+    while (!PeekMessageW(&msg, app.hwnd, WM_APP_PREVIEW_READY, WM_APP_PREVIEW_READY, PM_REMOVE) &&
+           GetTickCount64() < until) Sleep(1);
+    Check(msg.message == WM_APP_PREVIEW_READY, "GIF playback advances");
+    DispatchMessageW(&msg);
+    Check(app.previewBitmap && !app.previewFailed, "updated GIF bitmap");
+    app.FilterChanged(0, L"", true);
+    app.WaitForSnapshot();
+    Check(!app.previewBitmap && !tab.view.recursive() && tab.view.size() == 2, "clear recursive search and stop GIF");
+    app.SetSearchScope(0, false);
+    app.showPreview = false;
+}
 
 void TestView() {
     TabState tab;
@@ -515,6 +595,28 @@ void TestNamePrompt(App& app) {
         HWND cancel = GetDlgItem(window, IDCANCEL);
         HWND submit = GetDlgItem(window, IDOK);
         Check(label && edit && submit && cancel, "name prompt controls");
+        // Render the owner-drawn button off screen and inspect its curved edge.
+        HDC screen = GetDC(window);
+        HDC dc = CreateCompatibleDC(screen);
+        HBITMAP bitmap = CreateCompatibleBitmap(screen, 180, 48);
+        ReleaseDC(window, screen);
+        auto old = SelectObject(dc, bitmap);
+        DRAWITEMSTRUCT item{};
+        item.hDC = dc;
+        item.hwndItem = submit;
+        item.CtlID = IDOK;
+        item.rcItem = {0, 0, 180, 48};
+        SendMessageW(window, WM_DRAWITEM, IDOK, (LPARAM)&item);
+        const auto bg = GetPixel(dc, 0, 0), face = GetPixel(dc, 30, 24);
+        int blended = 0;
+        for (int y = 0; y < 24; ++y) for (int x = 0; x < 24; ++x) {
+            auto pixel = GetPixel(dc, x, y);
+            if (pixel != bg && pixel != face && pixel != CLR_INVALID) ++blended;
+        }
+        SelectObject(dc, old);
+        DeleteObject(bitmap);
+        DeleteDC(dc);
+        Check(bg != face && blended > 5, "antialiased prompt corners");
         Check(GetWindowTextLengthW(label) && GetWindowTextLengthW(submit) &&
               GetWindowTextLengthW(cancel), "prompt labels");
         Check(SendMessageW(edit, EM_GETLIMITTEXT, 0, 0) == 255, "name field limit");
@@ -635,13 +737,14 @@ int wmain(int argc, wchar_t** argv) {
         Check(app.Init(GetModuleHandleW(nullptr), L"", false), "window creation");
         TestOrientation(app.wicFactory.Get());
         TestIconFrames(app.wicFactory.Get());
+        TestSearchAndGif(app);
         TestApp(app, fixture);
         TestAccessibleControls(app);
         TestWorkspace(app, fixture);
         TestReflow(app);
         TestNamePrompt(app);
         app.Shutdown();
-        puts("PASS: view, selection, queue, caches, EXIF, preview, navigation, minimize/restore, keyboard, UI Automation, themes, responsive layouts, reflow, prompts");
+        puts("PASS: view, selection, queue, caches, EXIF, preview, navigation, minimize/restore, keyboard, UI Automation, themes, responsive layouts, reflow, prompts, recursive search, GIF playback");
         return 0;
     } catch (const std::exception& e) {
         fprintf(stderr, "FAIL: %s\n", e.what());

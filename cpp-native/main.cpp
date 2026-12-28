@@ -33,6 +33,7 @@ constexpr int ID_INLINE_EDIT = 5001;
 constexpr UINT_PTR THUMB_TIMER = 700;
 constexpr UINT_PTR TRIM_TIMER = 701;
 constexpr UINT_PTR MOTION_TIMER = 702;
+constexpr UINT_PTR GIF_TIMER = 703;
 constexpr UINT_PTR FILTER_TIMER = 710; // one per pane
 constexpr float ToolbarHeight = 56.0f;
 constexpr float FilterInset = 34.0f;
@@ -78,6 +79,10 @@ struct TabState {
     std::wstring path;
     std::vector<std::wstring> back, forward;
     std::wstring query;
+    bool recursive = false;
+    bool filterPending = false;
+    bool DeepSearch() const { return recursive && !query.empty(); }
+    const wchar_t* SearchName() const { return recursive ? L"搜索当前文件夹及子目录" : L"筛选当前文件夹"; }
     SortSpec sort;
     float scrollY = 0;
     DirectoryView view;
@@ -87,7 +92,15 @@ struct TabState {
     int anchorIdx = -1;
     int focusIdx = -1;
 
-    std::wstring PathFor(const Entry& e) const { return JoinPath(path, e.name); }
+    const std::wstring& ParentFor(const Entry& e) const {
+        return e.parentIndex ? view.parents->at(e.parentIndex - 1) : path;
+    }
+    std::wstring PathFor(const Entry& e) const { return JoinPath(ParentFor(e), e.name); }
+    std::wstring DisplayName(const Entry& e) const {
+        if (!e.parentIndex) return e.name;
+        const auto& parent = ParentFor(e);
+        return e.name + L"  ·  " + parent.substr(path.size() + (path.back() == L'\\' ? 0 : 1));
+    }
     bool IsSelected(int row) const { return (size_t)row < view.size() && selected.Contains(view.Id(row)); }
     void ClearSelection() {
         selected.Clear();
@@ -108,7 +121,12 @@ struct TabState {
         focusIdx = row;
     }
     void ReplaceView(DirectoryView next) {
-        if (view.source != next.source || view.query != next.query) {
+        if (view.partial && next.recursive() && view.query == next.query) {
+            // Snapshots of one search are append-only before sorting.
+            auto remap = [&](int row) { return (size_t)row < view.size() ? next.FindRow(view.Id(row)) : -1; };
+            focusIdx = remap(focusIdx);
+            anchorIdx = remap(anchorIdx);
+        } else if (view.source != next.source || view.query != next.query) {
             ClearSelection();
             scrollY = 0;
         } else if (view.visible != next.visible) {
@@ -122,6 +140,7 @@ struct TabState {
     }
     void Release() {
         view = {};
+        filterPending = false;
         loading = false;
         selected = {};
         anchorIdx = focusIdx = -1;
@@ -157,7 +176,7 @@ enum class HitKind {
     CmdNew, CmdCut, CmdCopy, CmdPaste, CmdRename, CmdDelete, CmdExplore, CmdPreview,
     PaneTab, PaneTabClose, PaneTabsMenu, PaneNewTab, PaneViewList, PaneViewTile,
     PaneBack, PaneFwd, PaneUp, PaneRefresh,
-    PaneCrumb, PaneCrumbBlank, PaneFilterBox, PaneFilterClear,
+    PaneCrumb, PaneCrumbBlank, PaneFilterBox, PaneFilterClear, PaneSearchScope,
     PaneSortCol, PaneItem, PaneScrollbar,
     SplitterV, SplitterH,
     PreviewClose, PreviewZoomOut, PreviewZoomReset, PreviewZoomIn, PreviewImage
@@ -457,7 +476,7 @@ public:
         ReleasePane(idx);
         auto& tab = panes[idx].tab();
         tab.loading = true;
-        directories.Request(idx, tab.path, {}, tab.query, tab.sort);
+        directories.Request(idx, tab.path, {}, tab.query, tab.sort, tab.recursive);
         if (idx == activePane) UpdatePreview();
         Invalidate();
     }
@@ -466,22 +485,41 @@ public:
         KillTimer(hwnd, FILTER_TIMER + idx);
         if (idx >= layoutCount) return;
         auto& tab = panes[idx].tab();
-        if (!tab.view.source) return; // An ongoing scan will pick up the latest query.
+        tab.filterPending = false;
+        if (tab.view.partial) {
+            tab.Release();
+            ++panes[idx].revision;
+            if (idx == activePane) UpdatePreview();
+        }
         tab.loading = true;
-        directories.Request(idx, tab.path, tab.view, tab.query, tab.sort);
+        directories.Request(idx, tab.path, tab.view, tab.query, tab.sort, tab.recursive);
+        Invalidate();
     }
 
-    void FilterChanged(int idx, const std::wstring& value, bool immediate) {
+    void FilterChanged(int idx, const std::wstring& value, bool immediate, bool scopeChanged = false) {
         auto& tab = panes[idx].tab();
-        if (tab.query != value) {
+        if (tab.query != value || scopeChanged) {
+            const bool scan = tab.DeepSearch() || tab.view.recursive();
             tab.query = value;
-            tab.ClearSelection();
+            directories.Cancel(idx);
+            if (scan || tab.DeepSearch()) {
+                tab.Release();
+                ++panes[idx].revision;
+            } else tab.ClearSelection();
+            tab.loading = tab.filterPending = true;
             if (idx == activePane) UpdatePreview();
             Invalidate();
-            if (tab.view.source && !immediate && SetTimer(hwnd, FILTER_TIMER + idx, 120, nullptr)) return;
+            if (!immediate && SetTimer(hwnd, FILTER_TIMER + idx, tab.DeepSearch() ? 350 : 120, nullptr)) return;
         }
-        if (tab.view.source && (tab.view.query != tab.query || tab.loading))
-            ApplyPaneFilterSort(idx);
+        if (tab.filterPending) ApplyPaneFilterSort(idx);
+    }
+
+    void SetSearchScope(int idx, bool deep) {
+        auto& tab = panes[idx].tab();
+        if (tab.recursive == deep) return;
+        tab.recursive = deep;
+        if (!tab.query.empty()) FilterChanged(idx, tab.query, true, true);
+        Invalidate();
     }
 
     void DirectoryReady(int idx) {
@@ -496,19 +534,8 @@ public:
         if (idx >= layoutCount) return;
         auto& pane = panes[idx];
         auto& tab = pane.tab();
-        tab.loading = false;
+        tab.loading = result->view.partial;
         tab.errorMsg = std::move(result->error);
-        if (result->view.source && (result->view.query != tab.query || result->view.sort != tab.sort)) {
-            // Filter input changed during enumeration. Reuse that enumeration,
-            // without exposing rows from an out-of-date query.
-            if (!tab.view.source) {
-                tab.view.source = std::move(result->view.source);
-                tab.view.order = std::move(result->view.order);
-                tab.view.sort = result->view.sort;
-            }
-            ApplyPaneFilterSort(idx);
-            return;
-        }
         tab.ReplaceView(std::move(result->view));
         ++pane.revision;
         if (idx == activePane) UpdatePreview();
@@ -640,6 +667,7 @@ public:
         auto path = e ? panes[activePane].tab().PathFor(*e) : std::wstring{};
         if (e && hasPreviewEntry && previewPath == path && previewEntry.modKey == e->modKey &&
             previewEntry.bytes == e->bytes && previewEntry.folder == e->folder) return;
+        KillTimer(hwnd, GIF_TIMER);
         previewPath = std::move(path);
         hasPreviewEntry = e != nullptr;
         previewEntry = e ? *e : Entry{};
@@ -696,7 +724,7 @@ public:
     void ActionRename(int idx) {
         const Entry* e = PrimarySelection(idx);
         if (!e) return;
-        const auto directory = panes[idx].tab().path;
+        const auto directory = panes[idx].tab().ParentFor(*e);
         const auto original = e->name;
         std::wstring name = original;
         if (!NamePrompt(NamePrompt::Action::Rename, pal, dark, textSize).Show(hwnd, name)) return;
@@ -713,7 +741,7 @@ public:
     void ActionDelete(int idx) {
         auto paths = SelectedPaths(idx);
         if (paths.empty()) return;
-        std::wstring target = paths.size() == 1 ? L"“" + ShortName(paths[0]) + L"”" :
+        std::wstring target = paths.size() == 1 ? L"“" + (panes[idx].tab().view.recursive() ? paths[0] : ShortName(paths[0])) + L"”" :
             L"所选的 " + std::to_wstring(paths.size()) + L" 项";
         std::wstring msg = L"删除" + target + L"？\n无法移入回收站的项目可能会被永久删除。";
         if (MessageBoxW(hwnd, msg.c_str(), L"删除确认", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) return;
@@ -735,6 +763,12 @@ public:
     static LRESULT CALLBACK InlineEditProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         auto* app = (App*)GetWindowLongPtrW(h, GWLP_USERDATA);
         if (msg == WM_KEYDOWN) {
+            if (app->editIsFilter && wp == 'F' && (GetKeyState(VK_CONTROL) & 0x8000)) {
+                app->SetSearchScope(app->editPane, (GetKeyState(VK_SHIFT) & 0x8000) != 0);
+                NameEdit(h, app->panes[app->editPane].tab().SearchName());
+                SendMessageW(h, EM_SETSEL, 0, -1);
+                return 0;
+            }
             if (wp == VK_TAB) {
                 bool back = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
                 app->CloseInlineEdit(app->editIsFilter);
@@ -750,6 +784,8 @@ public:
         return CallWindowProcW(app->origEditProc, h, msg, wp, lp);
     }
 
+    static float ScopeWidth(RectF r) { return r.w >= 300 ? 76.f : 32.f; }
+
     void OpenInlineEdit(int paneIdx, bool isFilter) {
         CloseInlineEdit(false);
         editPane = paneIdx;
@@ -761,7 +797,7 @@ public:
         float scale = dpi / 96.0f;
         int x = (int)((r.x + (isFilter ? FilterInset : 6.0f)) * scale);
         int y = (int)((r.y + (r.h - (textSize + 5.f)) * 0.5f) * scale);
-        int w = std::max(40, (int)((r.w - (isFilter ? FilterInset + 34.f : 12.f)) * scale));
+        int w = std::max(40, (int)((r.w - (isFilter ? FilterInset + 34.f + ScopeWidth(r) : 12.f)) * scale));
         int h = (int)std::ceil((textSize + 5.f) * scale);
 
         const std::wstring& initText = isFilter ? panes[paneIdx].tab().query : panes[paneIdx].tab().path;
@@ -770,7 +806,7 @@ public:
                                 x, y, w, h, hwnd, (HMENU)(INT_PTR)ID_INLINE_EDIT, GetModuleHandleW(nullptr), nullptr);
         if (!hEdit) return;
         editAccessId = ++nextAccessId;
-        NameEdit(hEdit, isFilter ? L"筛选当前文件夹" : L"文件夹路径");
+        NameEdit(hEdit, isFilter ? panes[paneIdx].tab().SearchName() : L"文件夹路径");
         if (hEditFont) DeleteObject(hEditFont);
         hEditFont = CreateFontW(-(int)((textSize - 1.0f) * scale), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                 OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei UI");
@@ -994,10 +1030,14 @@ public:
         case HitKind::PaneRefresh: return L"刷新";
         case HitKind::PaneCrumb: return h.str.empty() ? L"编辑路径" : h.str;
         case HitKind::PaneCrumbBlank: return L"编辑路径";
-        case HitKind::PaneFilterBox: return L"筛选当前文件夹";
+        case HitKind::PaneFilterBox: return panes[h.a].tab().SearchName();
+        case HitKind::PaneSearchScope: return panes[h.a].tab().recursive ? L"仅搜索当前文件夹" : L"包含子目录";
         case HitKind::PaneFilterClear: return L"清除筛选";
         case HitKind::PaneSortCol: return h.b == 0 ? L"按名称排序" : h.b == 1 ? L"按修改时间排序" : L"按大小排序";
-        case HitKind::PaneItem: return panes[h.a].tab().view[h.b].name;
+        case HitKind::PaneItem: {
+            const auto& tab = panes[h.a].tab();
+            return tab.view.recursive() ? tab.PathFor(tab.view[h.b]) : tab.view[h.b].name;
+        }
         case HitKind::PreviewClose: return L"关闭预览";
         case HitKind::PreviewZoomOut: return L"缩小";
         case HitKind::PreviewZoomReset: return L"适应窗口";
@@ -1007,8 +1047,8 @@ public:
         }
     }
 
-    const wchar_t* Shortcut(HitKind k) const {
-        switch (k) {
+    const wchar_t* Shortcut(const HitZone& hit) const {
+        switch (hit.kind) {
         case HitKind::WinClose: return L"Alt+F4";
         case HitKind::SidebarToggle: return L"Ctrl+B";
         case HitKind::PaneNewTab: return L"Ctrl+T";
@@ -1019,7 +1059,8 @@ public:
         case HitKind::PaneUp: return L"Backspace";
         case HitKind::PaneRefresh: return L"F5";
         case HitKind::PaneCrumbBlank: return L"Ctrl+L";
-        case HitKind::PaneFilterBox: return L"Ctrl+F";
+        case HitKind::PaneFilterBox: return panes[hit.a].tab().recursive ? L"Ctrl+Shift+F" : L"Ctrl+F";
+        case HitKind::PaneSearchScope: return panes[hit.a].tab().recursive ? L"Ctrl+F" : L"Ctrl+Shift+F";
         case HitKind::CmdCut: return L"Ctrl+X";
         case HitKind::CmdCopy: return L"Ctrl+C";
         case HitKind::CmdPaste: return L"Ctrl+V";
@@ -1064,8 +1105,9 @@ public:
             const auto& h = hits[index];
             tipText = Name(h);
             if (h.kind == HitKind::SideLink) tipText = h.str;
+            if (h.kind == HitKind::PaneFilterBox && panes[h.a].tab().view.skipped) tipText += L"（已跳过无法读取的目录）";
             if (h.kind == HitKind::PaneCrumbBlank) tipText = panes[h.a].tab().path;
-            auto shortcut = Shortcut(h.kind);
+            auto shortcut = Shortcut(h);
             if (*shortcut) tipText += std::wstring(L"   ") + shortcut;
             if (!tipText.empty()) info.rect = Pixels(h.rect);
         }
@@ -1314,19 +1356,11 @@ public:
             x += 44;
         }
 
-        const bool enabled = Enabled(HitKind::CmdNew, activePane);
-        const float labelW = MeasureTextW(fmtSmallBold.Get(), L"新建文件夹");
-        const RectF create{x, 11, labelW + 48, 34};
-        FillRect(t, create, !enabled ? pal.surface : hover(HitKind::CmdNew) ? pal.accentHover : pal.accent, 17);
-        const auto primary = enabled ? pal.onAccent : pal.muted;
-        DrawIcon(t, Icon::Plus, {x + 11, 11, 18, 34}, primary, 18, 2);
-        DrawTxt(t, L"新建文件夹", {x + 33, 11, labelW + 2, 34}, fmtSmallBold.Get(), primary);
-        AddHit(create, HitKind::CmdNew);
-        x = create.right() + (compact ? 7 : 14);
         auto cmd = [&](HitKind kind, Icon icon, bool on = false) {
             IconButton(t, {x, 11, button, 34}, kind, icon, hover(kind), 0, on);
             x += button;
         };
+        cmd(HitKind::CmdNew, Icon::FolderPlus);
         cmd(HitKind::CmdCut, Icon::Cut);
         cmd(HitKind::CmdCopy, Icon::Copy);
         cmd(HitKind::CmdPaste, Icon::Paste);
@@ -1506,11 +1540,21 @@ public:
                        ? WithAlpha(pal.muted, 0.62f) : pal.lineStrong, radius, editing ? 1.5f : 1.f);
         DrawIcon(t, Icon::Search, {r.x + 10, r.y, 18, r.h}, editing || filtered ? pal.accent : pal.muted, 18);
 
+        float scopeW = ScopeWidth(r);
+        RectF scope{r.right() - scopeW - 4, r.y + (r.h - 26) / 2, scopeW, 26};
+        if (tab.recursive || hover(HitKind::PaneSearchScope, idx))
+            FillRect(t, scope, tab.recursive ? pal.tint : pal.hover, 10);
+        auto color = tab.recursive ? pal.accent : pal.muted;
+        DrawIcon(t, tab.recursive ? Icon::Check : Icon::Folder,
+                 {scope.x + (scopeW > 32 ? 5 : 7), scope.y, 18, scope.h}, color, 16);
+        if (scopeW > 32)
+            DrawTxt(t, L"子目录", {scope.x + 24, scope.y, scope.w - 26, scope.h}, fmtMicro.Get(), color);
+        AddHit(scope, HitKind::PaneSearchScope, idx);
         if (!editing) {
-            float right = r.right() - (filtered ? 36 : 14);
+            float right = scope.x - (filtered ? 32 : 6);
             const float start = r.x + FilterInset;
-            if (!tab.loading || !tab.view.empty()) {
-                std::wstring info = tab.selected.empty()
+            {
+                std::wstring info = tab.loading ? L"搜索中…" : tab.selected.empty()
                     ? std::to_wstring(tab.view.size()) + L" 项"
                     : L"已选 " + std::to_wstring(tab.selected.size()) + L" / " + std::to_wstring(tab.view.size());
                 float countW = std::ceil(MeasureTextW(fmtMicro.Get(), info)) + 2;
@@ -1524,12 +1568,12 @@ public:
                     right -= countW + 12;
                 }
             }
-            DrawTxt(t, filtered ? tab.query : (right - start < 78 ? L"筛选" : L"筛选文件"),
+            DrawTxt(t, filtered ? tab.query : (right - start < 78 ? L"搜索" : L"搜索文件"),
                     {start, r.y, right - start, r.h}, fmtSmall.Get(), filtered ? pal.ink : pal.muted);
-            AddHit({r.x, r.y, r.w - (filtered ? 32 : 0), r.h}, HitKind::PaneFilterBox, idx);
+            AddHit({r.x, r.y, scope.x - r.x - (filtered ? 30 : 0), r.h}, HitKind::PaneFilterBox, idx);
         }
         if (filtered) {
-            RectF clear{r.right() - 32, r.y + (r.h - 26) / 2, 26, 26};
+            RectF clear{scope.x - 29, r.y + (r.h - 26) / 2, 26, 26};
             IconButton(t, clear, HitKind::PaneFilterClear, Icon::Close, hover(HitKind::PaneFilterClear, idx), idx, false, 15);
         }
     }
@@ -1631,7 +1675,7 @@ public:
         p.filterBoxRect = {r.x + pad, bodyR.bottom() + (compact ? 4 : 8), r.w - 2 * pad, fieldH};
 
         auto emptyState = [&] {
-            std::wstring msg = tab.loading ? L"读取中…" : !tab.errorMsg.empty() ? tab.errorMsg :
+            std::wstring msg = tab.loading ? (tab.DeepSearch() ? L"搜索中…" : L"读取中…") : !tab.errorMsg.empty() ? tab.errorMsg :
                                tab.query.empty() ? L"此文件夹为空" : L"没有匹配的文件";
             DrawTxt(t, msg, p.listRect.inset(14, 0), fmtBody.Get(), pal.muted, DWRITE_TEXT_ALIGNMENT_CENTER);
         };
@@ -1678,7 +1722,7 @@ public:
                     } else if (isHov(HitKind::PaneItem, idx, i)) FillRect(t, rowR, pal.hover, 9);
 
                     DrawEntryIcon(t, e, {hName.x, rowR.y, 20, rowR.h}, 19);
-                    DrawTxt(t, e.name, {hName.x + 29, rowR.y, nameW - 36, rowR.h},
+                    DrawTxt(t, e.parentIndex ? tab.DisplayName(e) : e.name, {hName.x + 29, rowR.y, nameW - 36, rowR.h},
                             fmtBody.Get(), pal.ink);
                     auto detail = sel ? pal.sub : pal.muted;
                     if (showMod) DrawTxt(t, e.ModifiedText(), {hMod.x, rowR.y, modW - 8, rowR.h},
@@ -1743,7 +1787,7 @@ public:
                             FillRect(t, check, pal.accent, 9);
                             DrawIcon(t, Icon::Check, check, pal.onAccent, 13, 2.6f);
                         }
-                        DrawTxt(t, e.name, { cell.x + 6, thumbBox.bottom() + 4, cell.w - 12, 24 }, fmtSmall.Get(), pal.ink, DWRITE_TEXT_ALIGNMENT_CENTER);
+                        DrawTxt(t, e.parentIndex ? tab.DisplayName(e) : e.name, { cell.x + 6, thumbBox.bottom() + 4, cell.w - 12, 24 }, fmtSmall.Get(), pal.ink, DWRITE_TEXT_ALIGNMENT_CENTER);
                         AddHit(cell, HitKind::PaneItem, idx, i);
                     }
                 }
@@ -2107,7 +2151,7 @@ public:
             item.id = h.accessId;
             item.bounds = Pixels(h.rect);
             item.name = std::move(name);
-            item.shortcut = Shortcut(h.kind);
+            item.shortcut = Shortcut(h);
             item.enabled = Enabled(h);
             if (h.kind >= HitKind::PaneTab && h.kind <= HitKind::PaneScrollbar && layoutCount > 1)
                 item.status = L"窗格 " + std::to_wstring(h.a + 1) + L" ";
@@ -2145,7 +2189,7 @@ public:
             edit.host = hEdit;
             edit.type = UIA_EditControlTypeId;
             edit.bounds = Pixels(editIsFilter ? pane.filterBoxRect : pane.pathBoxRect);
-            edit.name = editIsFilter ? L"筛选当前文件夹" : L"文件夹路径";
+            edit.name = editIsFilter ? pane.tab().SearchName() : L"文件夹路径";
             if (GetFocus() == hEdit) frame->focus = edit.id;
             frame->items.push_back(std::move(edit));
         }
@@ -2292,6 +2336,10 @@ public:
             activePane = h.a;
             OpenInlineEdit(h.a, true);
             break;
+        case HitKind::PaneSearchScope:
+            SetSearchScope(h.a, !panes[h.a].tab().recursive);
+            OpenInlineEdit(h.a, true);
+            break;
         case HitKind::PaneFilterClear:
             FilterChanged(h.a, L"", true);
             Invalidate();
@@ -2335,7 +2383,7 @@ public:
         AppendMenuW(m, MF_STRING | (Enabled(HitKind::CmdPaste, paneIdx) ? 0 : MF_GRAYED), 6, L"粘贴");
         AppendMenuW(m, MF_STRING | (hasSel ? 0 : MF_GRAYED), 7, L"复制路径");
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(m, MF_STRING | (Enabled(HitKind::CmdNew, paneIdx) ? 0 : MF_GRAYED), 8, L"新建文件夹");
+        AppendMenuW(m, MF_STRING | (Enabled(HitKind::CmdNew, paneIdx) ? 0 : MF_GRAYED), 8, L"新建文件夹\tCtrl+Shift+N");
         AppendMenuW(m, MF_STRING | (e ? 0 : MF_GRAYED), 9, L"重命名");
         AppendMenuW(m, MF_STRING | (hasSel ? 0 : MF_GRAYED), 10, L"删除");
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
@@ -2418,7 +2466,7 @@ public:
             case 'T': NewTab(activePane, t.path); return;
             case 'W': CloseTab(activePane, p.currentTab); return;
             case 'L': OpenInlineEdit(activePane, false); return;
-            case 'F': OpenInlineEdit(activePane, true); return;
+            case 'F': SetSearchScope(activePane, false); OpenInlineEdit(activePane, true); return;
             case 'C': ActionCopy(activePane, false); return;
             case 'X': ActionCopy(activePane, true); return;
             case 'V': ActionPaste(activePane); return;
@@ -2431,6 +2479,11 @@ public:
         }
         if (ctrl && shift && vk == VK_TAB) {
             SwitchTab(activePane, (p.currentTab + (int)p.tabs.size() - 1) % (int)p.tabs.size());
+            return;
+        }
+        if (ctrl && shift && vk == 'F') {
+            SetSearchScope(activePane, true);
+            OpenInlineEdit(activePane, true);
             return;
         }
         if (ctrl && shift && vk == 'N') { ActionNewFolder(activePane); return; }
@@ -2947,7 +3000,11 @@ public:
             }
             return 0;
         case WM_TIMER:
-            if (wp == MOTION_TIMER) {
+            if (wp == GIF_TIMER) {
+                KillTimer(h, GIF_TIMER);
+                if (showPreview && !minimized && !previewLoading && hasPreviewEntry && previewEntry.ext == L".gif")
+                    thumbs.SetPreview(previewSeq, previewPath, previewEntry.ext);
+            } else if (wp == MOTION_TIMER) {
                 KillTimer(h, MOTION_TIMER);
                 if (std::exchange(motionPending, false) && !minimized) Invalidate();
             } else if (wp == TRIM_TIMER) {
@@ -2958,7 +3015,8 @@ public:
                 thumbs.Acknowledge();
                 if (!minimized) Invalidate();
             } else if (wp >= FILTER_TIMER && wp < FILTER_TIMER + 4) {
-                ApplyPaneFilterSort((int)(wp - FILTER_TIMER));
+                int pane = (int)(wp - FILTER_TIMER);
+                if (pane < layoutCount && panes[pane].tab().filterPending) ApplyPaneFilterSort(pane);
             }
             return 0;
         case WM_APP_PREVIEW_READY:
@@ -2966,8 +3024,16 @@ public:
                 if (auto result = thumbs.TakePreview(previewSeq)) {
                     previewLoading = false;
                     previewFailed = !result->ok;
-                    previewBitmap.Reset();
-                    previewPixels = std::move(result->image);
+                    auto& frame = result->image;
+                    if (previewBitmap && result->ok && !frame.bgra.empty() &&
+                        previewBitmap->GetPixelSize().width == (UINT)frame.width &&
+                        previewBitmap->GetPixelSize().height == (UINT)frame.height &&
+                        SUCCEEDED(previewBitmap->CopyFromMemory(nullptr, frame.bgra.data(), frame.width * 4))) {
+                        std::vector<uint8_t>().swap(frame.bgra);
+                    } else previewBitmap.Reset();
+                    previewPixels = std::move(frame);
+                    if (result->ok && result->delay && !minimized && showPreview)
+                        SetTimer(h, GIF_TIMER, result->delay, nullptr);
                     previewText = std::move(result->text);
                     Invalidate();
                 }

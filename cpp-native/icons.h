@@ -9,7 +9,7 @@ enum class Icon : uint8_t {
     Sidebar, Preview, Single, Split, Quad, List, Grid,
     Plus, Minus, Close, Maximize, Restore, Check, Star, Sun, Moon,
     Back, Forward, Up, Down, Chevron, Refresh, Search, External,
-    Cut, Copy, Paste, Rename, Trash,
+    FolderPlus, Cut, Copy, Paste, Rename, Trash,
     Home, Desktop, Download, Drive, Folder, File, Document, Code, Picture,
     Video, Play, Music, Archive, Application, Sheet, Presentation,
     Count
@@ -139,11 +139,17 @@ class Icons {
             box(2, 12, 22, 20, 3); move(2.5f, 13.5f); line(5, 6);
             curve(5.4f, 4.6f, 6, 4, 8, 4); line(16, 4); curve(18, 4, 18.6f, 4.6f, 19, 6);
             line(21.5f, 13.5f); segment(6, 16, 8, 16); break;
+        case Icon::FolderPlus:
         case Icon::Folder:
             move(2, 7); curve(2, 5, 3, 4, 5, 4); line(9, 4);
             curve(10, 4, 10.3f, 4.2f, 11, 5); line(12.5f, 6.5f); line(19, 6.5f);
             curve(21, 6.5f, 22, 7.5f, 22, 9.5f); line(22, 17);
-            curve(22, 19, 21, 20, 19, 20); line(5, 20); curve(3, 20, 2, 19, 2, 17); finish(true); break;
+            curve(22, 19, 21, 20, 19, 20); line(5, 20); curve(3, 20, 2, 19, 2, 17); finish(true);
+            if (id == Icon::FolderPlus) {
+                segment(8, 13, 16, 13);
+                segment(12, 9, 12, 17);
+            }
+            break;
         case Icon::File: page(); break;
         case Icon::Document: page(); segment(8.5f, 12, 15.5f, 12); segment(8.5f, 16, 13.5f, 16); break;
         case Icon::Code:

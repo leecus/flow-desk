@@ -1,5 +1,6 @@
 #pragma once
 #include "fs_ops.h"
+#include "gif_preview.h"
 #include <array>
 #include <chrono>
 #include <optional>
@@ -70,6 +71,7 @@ struct ThumbRequest {
 };
 
 struct PreviewResult {
+    UINT delay = 0;
     DecodedImage image;
     std::wstring text;
     bool ok = false;
@@ -81,7 +83,7 @@ class ThumbEngine {
     enum Lane { Images, Video, Preview };
     struct PreviewJob {
         std::wstring path;
-        bool video, text;
+        bool video, text, gif;
         uint64_t seq;
     };
 
@@ -148,6 +150,7 @@ public:
         preview_.reset();
         result_.reset();
         ++previewSeq_;
+        cv_.notify_all();
     }
     bool PendingTiles() {
         std::lock_guard lock(mutex_);
@@ -176,8 +179,7 @@ public:
         previewSeq_ = seq;
         preview_.reset();
         result_.reset();
-        if (path.empty()) return;
-        preview_ = PreviewJob{std::move(path), IsVideoExt(ext), IsTextExt(ext), seq};
+        if (!path.empty()) preview_ = PreviewJob{std::move(path), IsVideoExt(ext), IsTextExt(ext), ext == L".gif", seq};
         cv_.notify_all();
     }
     std::optional<PreviewResult> TakePreview(uint64_t seq) {
@@ -192,10 +194,20 @@ private:
         queues_[Video].clear();
         wanted_.clear();
     }
-    void DecodePreview(IWICImagingFactory* wic, const PreviewJob& job) {
+    void DecodePreview(IWICImagingFactory* wic, const PreviewJob& job, std::unique_ptr<GifPreview>& gif) {
         PreviewResult result;
         try {
-            if (job.text) {
+            if (job.gif && wic) {
+                if (!gif) {
+                    gif = std::make_unique<GifPreview>();
+                    if (!gif->Open(wic, job.path)) gif.reset();
+                }
+                result.ok = gif && gif->Next(wic, result.image, result.delay);
+                if (!result.ok) {
+                    gif.reset();
+                    result.ok = DecodeWithWIC(wic, job.path, 1024, result.image);
+                }
+            } else if (job.text) {
                 result.text = ReadTextPreview(job.path);
                 result.ok = true;
             } else {
@@ -204,6 +216,7 @@ private:
             }
         } catch (const std::exception&) { result.ok = false; }
 
+        if (!result.ok || !result.delay) gif.reset();
         std::lock_guard lock(mutex_);
         previewBusy_ = false;
         if (queues_[Video].size() > 1) cv_.notify_all();
@@ -240,21 +253,29 @@ private:
         if (lane != Preview) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         ComPtr<IWICImagingFactory> wic;
         if (lane != Video) CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic));
+        std::unique_ptr<GifPreview> gif;
+        uint64_t gifSeq = 0;
         for (;;) {
             std::unique_lock lock(mutex_);
             cv_.wait(lock, [&] {
                 if (stop_) return true;
-                if (lane == Preview) return preview_.has_value();
+                if (lane == Preview) return preview_.has_value() || (gif && gifSeq != previewSeq_);
                 if (!queues_[lane].empty()) return true;
                 return canAssistVideo && queues_[Video].size() > 1 && !previewBusy_ && !preview_;
             });
             if (stop_) break;
             if (lane == Preview) {
+                if (gif && gifSeq != previewSeq_) {
+                    lock.unlock();
+                    gif.reset();
+                    continue;
+                }
+                gifSeq = previewSeq_;
                 previewBusy_ = true;
                 auto job = std::move(*preview_);
                 preview_.reset();
                 lock.unlock();
-                DecodePreview(wic.Get(), job);
+                DecodePreview(wic.Get(), job, gif);
             } else {
                 const auto deadline = resume_;
                 if (Clock::now() < deadline) {
@@ -269,6 +290,7 @@ private:
                 DecodeThumb(wic.Get(), job);
             }
         }
+        gif.reset();
         wic.Reset();
         if (SUCCEEDED(com)) CoUninitialize();
     }
