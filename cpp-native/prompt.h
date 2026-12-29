@@ -2,6 +2,7 @@
 #include "accessibility.h"
 #include "theme.h"
 #include <dwmapi.h>
+#include <vector>
 
 namespace fd {
 
@@ -91,56 +92,64 @@ private:
 
     void Layout() {
         HFONT old = font;
-        font = CreateFontW(-Px(fontSize), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                           OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                           DEFAULT_PITCH, L"Microsoft YaHei UI");
+        font = EditFont(fontSize, dpi);
         for (HWND h : {label, edit, cancel, submit}) SendMessageW(h, WM_SETFONT, (WPARAM)font, FALSE);
         if (old) DeleteObject(old);
         field = {Px(22), Px(49), Px(398), Px(91)};
         MoveWindow(label, Px(22), Px(14), Px(376), Px(29), TRUE);
-        int height = Px(fontSize + 7);
+        int height = EditHeight(edit, font, Px(fontSize + 7));
         MoveWindow(edit, Px(34), (field.top + field.bottom - height) / 2, Px(352), height, TRUE);
+        SendMessageW(edit, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, 0);
         MoveWindow(cancel, Px(208), Px(108), Px(90), Px(36), TRUE);
         MoveWindow(submit, Px(308), Px(108), Px(90), Px(36), TRUE);
         InvalidateRect(window, nullptr, FALSE);
     }
 
-    Microsoft::WRL::ComPtr<ID2D1Factory> factory;
-    Microsoft::WRL::ComPtr<ID2D1DCRenderTarget> target;
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brush;
+    std::vector<uint32_t> pixels;
 
-    void Rounded(HDC dc, RECT r, D2D1_COLOR_F fill, D2D1_COLOR_F line, int radius) {
-        if (!factory) D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, factory.GetAddressOf());
-        if (factory && !target) {
-            auto props = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_DEFAULT,
-                D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), 96, 96);
-            factory->CreateDCRenderTarget(&props, &target);
+    // The native edit clips its parent DC. Rasterise the outline independently
+    // of that clip and blit it 1:1, including on machines without a D2D device.
+    void Rounded(HDC dc, RECT r, D2D1_COLOR_F fill, D2D1_COLOR_F line, int radius, bool active = false) {
+        const int w = r.right - r.left, h = r.bottom - r.top;
+        const int rad = std::min(Px(radius), std::min(w, h) / 2);
+        if (rad < 1) return;
+        const int stroke = std::min(rad, active ? MulDiv(3, dpi, 192) : Px(1));
+        constexpr int samples = 8, total = samples * samples;
+        auto color = [&](int outer, int inner) {
+            auto channel = [&](float bg, float edge, float face) {
+                return uint32_t(((total - outer) * bg + (outer - inner) * edge + inner * face) *
+                                (255.f / total) + .5f);
+            };
+            return (channel(palette.card.r, line.r, fill.r) << 16) |
+                   (channel(palette.card.g, line.g, fill.g) << 8) | channel(palette.card.b, line.b, fill.b);
+        };
+        const auto border = color(total, 0), inside = color(total, total);
+        pixels.assign(size_t(w) * h, border);
+        for (int y = stroke; y < h - stroke; ++y)
+            std::fill_n(pixels.data() + y * w + stroke, w - 2 * stroke, inside);
+        // Supersample one corner only. Mirror it to keep every edge symmetric.
+        const int outerRadius = rad * samples * 2, innerRadius = (rad - stroke) * samples * 2;
+        for (int y = 0; y < rad; ++y) for (int x = 0; x < rad; ++x) {
+            int outer = 0, inner = 0;
+            for (int sy = 0; sy < samples; ++sy) for (int sx = 0; sx < samples; ++sx) {
+                int dx = outerRadius - 2 * (x * samples + sx) - 1;
+                int dy = outerRadius - 2 * (y * samples + sy) - 1;
+                int d = dx * dx + dy * dy;
+                outer += d <= outerRadius * outerRadius;
+                inner += d <= innerRadius * innerRadius;
+            }
+            const auto value = color(outer, inner);
+            pixels[y * w + x] = pixels[y * w + w - 1 - x] = value;
+            pixels[(h - 1 - y) * w + x] = pixels[(h - y) * w - 1 - x] = value;
         }
-        if (target && !brush) target->CreateSolidColorBrush(fill, &brush);
-        if (target && brush && SUCCEEDED(target->BindDC(dc, &r))) {
-            float w = float(r.right - r.left), h = float(r.bottom - r.top);
-            float stroke = std::max(1.f, dpi / 96.f), inset = stroke / 2;
-            float rad = std::min(float(Px(radius)), (std::min(w, h) - stroke) / 2);
-            auto shape = D2D1::RoundedRect(D2D1::RectF(inset, inset, w - inset, h - inset), rad, rad);
-            target->BeginDraw();
-            target->Clear(palette.card);
-            target->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-            brush->SetColor(fill);
-            target->FillRoundedRectangle(shape, brush.Get());
-            brush->SetColor(line);
-            target->DrawRoundedRectangle(shape, brush.Get(), stroke);
-            if (SUCCEEDED(target->EndDraw())) return;
-            brush.Reset();
-            target.Reset();
-        }
-        // Keep the controls legible if the graphics device is unavailable.
-        int saved = SaveDC(dc);
-        SelectObject(dc, GetStockObject(DC_PEN));
-        SelectObject(dc, GetStockObject(DC_BRUSH));
-        SetDCPenColor(dc, ToColorRef(line));
-        SetDCBrushColor(dc, ToColorRef(fill));
-        RoundRect(dc, r.left, r.top, r.right, r.bottom, Px(2 * radius), Px(2 * radius));
-        RestoreDC(dc, saved);
+        BITMAPINFO info{};
+        info.bmiHeader = {sizeof(BITMAPINFOHEADER), w, -h, 1, 32, BI_RGB};
+        SetDIBitsToDevice(dc, r.left, r.top, w, h, 0, 0, 0, h, pixels.data(), &info, DIB_RGB_COLORS);
+    }
+
+    void PaintField(HDC dc) {
+        const bool focused = GetFocus() == edit;
+        Rounded(dc, field, palette.card, focused ? palette.accent : palette.lineStrong, 11, focused);
     }
 
     void DrawButton(const DRAWITEMSTRUCT& item) {
@@ -209,9 +218,15 @@ private:
             PAINTSTRUCT ps{};
             HDC dc = BeginPaint(hwnd, &ps);
             FillRect(dc, &ps.rcPaint, d.background);
-            d.Rounded(dc, d.field, d.palette.card,
-                      GetFocus() == d.edit ? d.palette.accent : d.palette.lineStrong, 10);
+            d.PaintField(dc);
             EndPaint(hwnd, &ps);
+            return 0;
+        }
+        case WM_PRINTCLIENT: {
+            RECT client{};
+            GetClientRect(hwnd, &client);
+            FillRect((HDC)wp, &client, d.background);
+            d.PaintField((HDC)wp);
             return 0;
         }
         case WM_DRAWITEM:

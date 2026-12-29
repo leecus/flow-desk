@@ -79,7 +79,7 @@ struct TabState {
     std::wstring path;
     std::vector<std::wstring> back, forward;
     std::wstring query;
-    bool recursive = false;
+    bool recursive = true;
     bool filterPending = false;
     bool DeepSearch() const { return recursive && !query.empty(); }
     const wchar_t* SearchName() const { return recursive ? L"搜索当前文件夹及子目录" : L"筛选当前文件夹"; }
@@ -337,7 +337,7 @@ public:
         int sx = area.right - area.left, sy = area.bottom - area.top;
         int initW = std::min(sx, MulDiv(1280, (int)dpi, 96));
         int initH = std::min(sy, MulDiv(800, (int)dpi, 96));
-        hwnd = CreateWindowExW(0, wc.lpszClassName, L"FlowDesk", WS_OVERLAPPEDWINDOW,
+        hwnd = CreateWindowExW(0, wc.lpszClassName, L"FlowDesk", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
                                area.left + (sx - initW) / 2, area.top + (sy - initH) / 2, initW, initH,
                                nullptr, nullptr, hInst, this);
         if (!hwnd) return false;
@@ -496,11 +496,12 @@ public:
         Invalidate();
     }
 
-    void FilterChanged(int idx, const std::wstring& value, bool immediate, bool scopeChanged = false) {
+    void FilterChanged(int idx, std::wstring_view input, bool immediate, bool scopeChanged = false) {
         auto& tab = panes[idx].tab();
+        auto value = SearchText(input);
         if (tab.query != value || scopeChanged) {
             const bool scan = tab.DeepSearch() || tab.view.recursive();
-            tab.query = value;
+            tab.query = std::move(value);
             directories.Cancel(idx);
             if (scan || tab.DeepSearch()) {
                 tab.Release();
@@ -509,7 +510,8 @@ public:
             tab.loading = tab.filterPending = true;
             if (idx == activePane) UpdatePreview();
             Invalidate();
-            if (!immediate && SetTimer(hwnd, FILTER_TIMER + idx, tab.DeepSearch() ? 350 : 120, nullptr)) return;
+            const UINT delay = tab.DeepSearch() ? (PathIsRootW(tab.path.c_str()) ? 650 : 300) : 120;
+            if (!immediate && SetTimer(hwnd, FILTER_TIMER + idx, delay, nullptr)) return;
         }
         if (tab.filterPending) ApplyPaneFilterSort(idx);
     }
@@ -764,7 +766,7 @@ public:
         auto* app = (App*)GetWindowLongPtrW(h, GWLP_USERDATA);
         if (msg == WM_KEYDOWN) {
             if (app->editIsFilter && wp == 'F' && (GetKeyState(VK_CONTROL) & 0x8000)) {
-                app->SetSearchScope(app->editPane, (GetKeyState(VK_SHIFT) & 0x8000) != 0);
+                if (GetKeyState(VK_SHIFT) & 0x8000) app->SetSearchScope(app->editPane, true);
                 NameEdit(h, app->panes[app->editPane].tab().SearchName());
                 SendMessageW(h, EM_SETSEL, 0, -1);
                 return 0;
@@ -775,7 +777,7 @@ public:
                 app->StepFocus(back);
                 return 0;
             }
-            if (wp == VK_RETURN) { app->CloseInlineEdit(true); return 0; }
+            if (wp == VK_RETURN) { app->CloseInlineEdit(true, true, true); return 0; }
             if (wp == VK_ESCAPE) { app->CloseInlineEdit(false); return 0; }
         } else if (msg == WM_KILLFOCUS) {
             app->CloseInlineEdit(app->editIsFilter, false);
@@ -784,7 +786,7 @@ public:
         return CallWindowProcW(app->origEditProc, h, msg, wp, lp);
     }
 
-    static float ScopeWidth(RectF r) { return r.w >= 300 ? 76.f : 32.f; }
+    static float ScopeWidth(RectF r) { return r.w >= 228 ? 76.f : 32.f; }
 
     void OpenInlineEdit(int paneIdx, bool isFilter) {
         CloseInlineEdit(false);
@@ -794,11 +796,14 @@ public:
         const RectF& r = isFilter ? panes[paneIdx].filterBoxRect : panes[paneIdx].pathBoxRect;
         if (r.empty()) return;
 
-        float scale = dpi / 96.0f;
-        int x = (int)((r.x + (isFilter ? FilterInset : 6.0f)) * scale);
-        int y = (int)((r.y + (r.h - (textSize + 5.f)) * 0.5f) * scale);
-        int w = std::max(40, (int)((r.w - (isFilter ? FilterInset + 34.f + ScopeWidth(r) : 12.f)) * scale));
-        int h = (int)std::ceil((textSize + 5.f) * scale);
+        const float scale = dpi / 96.f;
+        if (hEditFont) DeleteObject(hEditFont);
+        hEditFont = EditFont(textSize - 1, (int)dpi);
+        const int h = EditHeight(hwnd, hEditFont, MulDiv(textSize + 5, (int)dpi, 96));
+        const int x = (int)std::round((r.x + (isFilter ? FilterInset : 7.f)) * scale);
+        const int y = (int)std::round((r.y + r.h * .5f) * scale - h * .5f);
+        const int end = (int)std::round((r.right() - (isFilter ? 34.f + ScopeWidth(r) : 7.f)) * scale);
+        const int w = std::max(1, end - x);
 
         const std::wstring& initText = isFilter ? panes[paneIdx].tab().query : panes[paneIdx].tab().path;
         hEdit = CreateWindowExW(0, L"EDIT", initText.c_str(),
@@ -807,10 +812,8 @@ public:
         if (!hEdit) return;
         editAccessId = ++nextAccessId;
         NameEdit(hEdit, isFilter ? panes[paneIdx].tab().SearchName() : L"文件夹路径");
-        if (hEditFont) DeleteObject(hEditFont);
-        hEditFont = CreateFontW(-(int)((textSize - 1.0f) * scale), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                                OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei UI");
         SendMessageW(hEdit, WM_SETFONT, (WPARAM)hEditFont, TRUE);
+        SendMessageW(hEdit, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, 0);
         SetWindowLongPtrW(hEdit, GWLP_USERDATA, (LONG_PTR)this);
         origEditProc = (WNDPROC)SetWindowLongPtrW(hEdit, GWLP_WNDPROC, (LONG_PTR)InlineEditProc);
         SetFocus(hEdit);
@@ -818,7 +821,7 @@ public:
         Invalidate();
     }
 
-    void CloseInlineEdit(bool commit, bool returnFocus = true) {
+    void CloseInlineEdit(bool commit, bool returnFocus = true, bool submitted = false) {
         if (!hEdit) return;
         HWND h = hEdit;
         int pIdx = editPane;
@@ -836,7 +839,12 @@ public:
 
         if (pIdx >= 0 && pIdx < layoutCount) {
             if (isF) {
-                FilterChanged(pIdx, commit ? text : originalFilter, true);
+                const auto& tab = panes[pIdx].tab();
+                // Re-submitting a completed query asks the filesystem again. Do not restart
+                // a search that was already started by the debounce timer.
+                if (submitted && !tab.loading && !tab.query.empty() && tab.query == originalFilter &&
+                    tab.query == SearchText(text)) ReloadPane(pIdx);
+                else FilterChanged(pIdx, commit ? text : originalFilter, true);
             } else if (commit && !text.empty()) {
                 NavigatePane(pIdx, text);
             }
@@ -859,6 +867,21 @@ public:
         RectF adj = { r.x + 0.5f, r.y + 0.5f, std::max(0.0f, r.w - 1.0f), std::max(0.0f, r.h - 1.0f) };
         if (rad > 0) t->DrawRoundedRectangle(adj.rounded(rad), brush.Get(), sw);
         else t->DrawRectangle(adj.d2d(), brush.Get(), sw);
+    }
+
+    // Fill two concentric shapes. A fractional centred stroke otherwise
+    // straddles pixels unevenly at 125% / 150%, especially on the focus ring.
+    void EditFrame(ID2D1RenderTarget* t, RectF r, float radius, bool focused, bool hover = false) {
+        float dx, dy;
+        t->GetDpi(&dx, &dy);
+        const float scale = dx / 96.f;
+        auto snap = [scale](float value) { return std::round(value * scale) / scale; };
+        RectF box{snap(r.x), snap(r.y), snap(r.right()) - snap(r.x), snap(r.bottom()) - snap(r.y)};
+        const float stroke = snap(focused ? 1.5f : 1.f);
+        const float rad = snap(radius);
+        const auto edge = focused ? pal.accent : hover ? WithAlpha(pal.muted, .62f) : pal.lineStrong;
+        FillRect(t, box, edge, rad);
+        FillRect(t, box.inset(stroke, stroke), pal.card, rad - stroke);
     }
 
     void DrawLine(ID2D1RenderTarget* t, float x1, float y1, float x2, float y2, D2D1_COLOR_F c, float sw = 1.0f) {
@@ -1059,8 +1082,8 @@ public:
         case HitKind::PaneUp: return L"Backspace";
         case HitKind::PaneRefresh: return L"F5";
         case HitKind::PaneCrumbBlank: return L"Ctrl+L";
-        case HitKind::PaneFilterBox: return panes[hit.a].tab().recursive ? L"Ctrl+Shift+F" : L"Ctrl+F";
-        case HitKind::PaneSearchScope: return panes[hit.a].tab().recursive ? L"Ctrl+F" : L"Ctrl+Shift+F";
+        case HitKind::PaneFilterBox: return L"Ctrl+F";
+        case HitKind::PaneSearchScope: return panes[hit.a].tab().recursive ? L"" : L"Ctrl+Shift+F";
         case HitKind::CmdCut: return L"Ctrl+X";
         case HitKind::CmdCopy: return L"Ctrl+C";
         case HitKind::CmdPaste: return L"Ctrl+V";
@@ -1533,11 +1556,7 @@ public:
         const auto r = p.filterBoxRect;
         const bool editing = hEdit && editPane == idx && editIsFilter;
         const bool filtered = !tab.query.empty();
-        const float radius = r.h * 0.4f;
-        FillRect(t, {r.x, r.y + 2, r.w, r.h}, Hex(0, dark ? 0.14f : 0.035f), radius);
-        FillRect(t, r, pal.card, radius);
-        StrokeRect(t, r, editing ? pal.accent : hover(HitKind::PaneFilterBox, idx)
-                       ? WithAlpha(pal.muted, 0.62f) : pal.lineStrong, radius, editing ? 1.5f : 1.f);
+        EditFrame(t, r, r.h * .34f, editing, hover(HitKind::PaneFilterBox, idx));
         DrawIcon(t, Icon::Search, {r.x + 10, r.y, 18, r.h}, editing || filtered ? pal.accent : pal.muted, 18);
 
         float scopeW = ScopeWidth(r);
@@ -1661,7 +1680,7 @@ public:
         nx += 3 * buttonW + (narrow ? 2 : 6);
         p.pathBoxRect = {nx, y, refreshX - nx - (narrow ? 2 : 6), buttonH};
         const bool editingPath = hEdit && editPane == idx && !editIsFilter;
-        if (editingPath) StrokeRect(t, p.pathBoxRect, pal.accent, 8);
+        if (editingPath) EditFrame(t, p.pathBoxRect, 8, true);
         else {
             FillRect(t, p.pathBoxRect, isHov(HitKind::PaneCrumbBlank, idx) ? pal.hover : pal.surface, 8);
             RenderBreadcrumbs(t, idx, p.pathBoxRect, isHov);
@@ -1683,7 +1702,8 @@ public:
             const float hdrH = compact ? 26.f : 34.f;
             const float sizeW = std::ceil(textSize * 5.4f);
             const float dateWidth = std::ceil(textSize * 9.1f) + 10;
-            const bool showMod = bodyR.w >= dateWidth + sizeW + 196;
+            // Keep the relative location visible for same-named hits in a narrow pane.
+            const bool showMod = bodyR.w >= dateWidth + sizeW + (tab.view.recursive() ? 346 : 196);
             const float modW = showMod ? dateWidth : 0;
             const float edge = pad + 8;
             const float nameW = bodyR.w - sizeW - modW - edge * 2;
@@ -1722,8 +1742,9 @@ public:
                     } else if (isHov(HitKind::PaneItem, idx, i)) FillRect(t, rowR, pal.hover, 9);
 
                     DrawEntryIcon(t, e, {hName.x, rowR.y, 20, rowR.h}, 19);
-                    DrawTxt(t, e.parentIndex ? tab.DisplayName(e) : e.name, {hName.x + 29, rowR.y, nameW - 36, rowR.h},
-                            fmtBody.Get(), pal.ink);
+                    RectF nameBox{hName.x + 29, rowR.y, nameW - 36, rowR.h};
+                    if (e.parentIndex) DrawTxt(t, tab.DisplayName(e), nameBox, fmtBody.Get(), pal.ink);
+                    else DrawTxt(t, e.name, nameBox, fmtBody.Get(), pal.ink);
                     auto detail = sel ? pal.sub : pal.muted;
                     if (showMod) DrawTxt(t, e.ModifiedText(), {hMod.x, rowR.y, modW - 8, rowR.h},
                                          fmtSmall.Get(), detail);
@@ -2188,7 +2209,8 @@ public:
             edit.id = editAccessId;
             edit.host = hEdit;
             edit.type = UIA_EditControlTypeId;
-            edit.bounds = Pixels(editIsFilter ? pane.filterBoxRect : pane.pathBoxRect);
+            GetWindowRect(hEdit, &edit.bounds);
+            MapWindowPoints(nullptr, hwnd, reinterpret_cast<POINT*>(&edit.bounds), 2);
             edit.name = editIsFilter ? pane.tab().SearchName() : L"文件夹路径";
             if (GetFocus() == hEdit) frame->focus = edit.id;
             frame->items.push_back(std::move(edit));
@@ -2466,7 +2488,7 @@ public:
             case 'T': NewTab(activePane, t.path); return;
             case 'W': CloseTab(activePane, p.currentTab); return;
             case 'L': OpenInlineEdit(activePane, false); return;
-            case 'F': SetSearchScope(activePane, false); OpenInlineEdit(activePane, true); return;
+            case 'F': OpenInlineEdit(activePane, true); return;
             case 'C': ActionCopy(activePane, false); return;
             case 'X': ActionCopy(activePane, true); return;
             case 'V': ActionPaste(activePane); return;

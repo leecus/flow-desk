@@ -25,6 +25,7 @@ struct DirectoryView {
     std::shared_ptr<const Entries> source;
     std::shared_ptr<const Order> order;
     std::shared_ptr<const Order> visible;
+    uint64_t directoryStamp = 0;
     SortSpec sort;
     std::wstring query;
     std::shared_ptr<const std::vector<std::wstring>> parents;
@@ -161,16 +162,19 @@ private:
     }
     void SearchTree(Job& job, DirectoryResult& result) {
         using Clock = std::chrono::steady_clock;
-        std::vector<std::wstring> pending{job.path};
+        std::deque<std::wstring> pending{job.path};
         auto matches = std::make_shared<Entries>();
         auto parents = std::make_shared<std::vector<std::wstring>>();
         const NameFilter filter(job.query);
         Entries batch;
-        auto next = Clock::now() + std::chrono::milliseconds(400);
+        auto next = Clock::now() + std::chrono::milliseconds(180);
+        constexpr size_t previewLimit = 4096;
         size_t reported = 0;
         while (!pending.empty() && !job.cancel.stop_requested()) {
-            auto path = std::move(pending.back());
-            pending.pop_back();
+            // Visit the nearest directories first. Cap the breadth of the queue on large drives.
+            const bool wide = pending.size() > 4096;
+            auto path = std::move(wide ? pending.back() : pending.front());
+            if (wide) pending.pop_back(); else pending.pop_front();
             std::wstring error;
             if (!ReadDirectory(path, batch, error, job.cancel, &filter, &pending)) {
                 if (path == job.path) { result.error = std::move(error); return; }
@@ -183,22 +187,32 @@ private:
             }
             matches->insert(matches->end(), std::make_move_iterator(batch.begin()), std::make_move_iterator(batch.end()));
             // Publish bounded immutable snapshots; never share a growing vector with the UI.
-            if (matches->size() > reported && matches->size() <= 4096 && Clock::now() >= next) {
+            const size_t count = std::min(matches->size(), previewLimit);
+            if (!pending.empty() && count > reported &&
+                (count == previewLimit || Clock::now() >= next || parents->empty())) {
                 DirectoryResult interim;
-                interim.view.source = std::make_shared<Entries>(*matches);
-                interim.view.parents = std::make_shared<std::vector<std::wstring>>(*parents);
+                interim.view.source = std::make_shared<Entries>(matches->begin(), matches->begin() + count);
+                const auto parentCount = (*matches)[count - 1].parentIndex;
+                interim.view.parents = std::make_shared<std::vector<std::wstring>>(parents->begin(), parents->begin() + parentCount);
                 interim.view.partial = true;
                 if (!FilterAndSort(interim.view, job.query, job.sort, job.cancel)) return;
                 std::lock_guard lock(mutex_);
                 if (job.cancel.stop_requested()) return;
                 slots_[job.pane].ready = std::move(interim);
                 PostMessageW(window_, WM_APP_DIRECTORY_READY, job.pane, 0);
-                reported = matches->size();
-                next = Clock::now() + std::chrono::seconds(1);
+                reported = count;
+                next = Clock::now() + std::chrono::milliseconds(600);
             }
         }
         job.view.source = std::move(matches);
         job.view.parents = std::move(parents);
+    }
+    // A plain filter can share the current list, unless an external operation
+    // added, removed or renamed files since the snapshot was taken.
+    static uint64_t DirectoryStamp(const std::wstring& path) {
+        WIN32_FILE_ATTRIBUTE_DATA data{};
+        if (!GetFileAttributesExW(FindPath(path).c_str(), GetFileExInfoStandard, &data)) return 0;
+        return (uint64_t(data.ftLastWriteTime.dwHighDateTime) << 32) | data.ftLastWriteTime.dwLowDateTime;
     }
     void Loop() {
         SetThreadErrorMode(SEM_FAILCRITICALERRORS, nullptr);
@@ -217,10 +231,15 @@ private:
                     result.drives = GetDrives();
                 } else {
                     if (!job.view.source && job.deep) SearchTree(job, result);
-                    else if (!job.view.source) {
-                        auto entries = std::make_shared<Entries>();
-                        if (ReadDirectory(job.path, *entries, result.error, job.cancel))
-                            job.view.source = std::move(entries);
+                    else if (!job.deep && (!job.view.source || job.view.query != job.query)) {
+                        const auto stamp = DirectoryStamp(job.path);
+                        if (!job.view.source || !stamp || job.view.directoryStamp != stamp) {
+                            job.view = {};
+                            job.view.directoryStamp = stamp;
+                            auto entries = std::make_shared<Entries>();
+                            if (ReadDirectory(job.path, *entries, result.error, job.cancel))
+                                job.view.source = std::move(entries);
+                        }
                     }
                     if (job.view.source && FilterAndSort(job.view, job.query, job.sort, job.cancel))
                         result.view = std::move(job.view);

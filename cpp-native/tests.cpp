@@ -87,6 +87,7 @@ void TestSearchAndGif(App& app) {
     }
     app.SetLayout(1);
     app.NavigatePane(0, f.root.wstring());
+    app.SetSearchScope(0, false);
     app.FilterChanged(0, L"SAMPLE", true);
     app.WaitForSnapshot();
     auto& tab = app.panes[0].tab();
@@ -434,6 +435,99 @@ HitZone Control(const App& app, HitKind kind, int index = 0) {
     throw std::runtime_error("missing control");
 }
 
+void TestSearchInput(App& app) {
+    Fixtures f;
+    fs::create_directory(f.Add(L"资料"));
+    fs::create_directory(f.Add(L"资料\\归档"));
+    auto file = f.Add(L"资料\\归档\\年度报告1.PDF");
+    std::ofstream(file) << "nested";
+    app.SetLayout(2);
+    app.NavigatePane(1, f.root.wstring());
+    app.WaitForSnapshot();
+    auto& tab = app.panes[1].tab();
+    auto shortcut = [&](bool shift) {
+        // Set only this test thread's key state, without injecting OS input.
+        BYTE keys[256]{}, previous[256]{};
+        GetKeyboardState(previous);
+        keys[VK_CONTROL] = 0x80;
+        keys[VK_SHIFT] = shift ? 0x80 : 0;
+        SetKeyboardState(keys);
+        SendMessageW(app.hEdit ? app.hEdit : app.hwnd, WM_KEYDOWN, 'F', 1);
+        SetKeyboardState(previous);
+    };
+    auto click = [&](HitKind kind) {
+        app.Paint();
+        auto box = app.Pixels(Control(app, kind, 1).rect);
+        LPARAM pos = MAKELPARAM((box.left + box.right) / 2, (box.top + box.bottom) / 2);
+        SendMessageW(app.hwnd, WM_LBUTTONDOWN, MK_LBUTTON, pos);
+        SendMessageW(app.hwnd, WM_LBUTTONUP, 0, pos);
+    };
+    auto type = [&](const std::wstring& s, bool enter) {
+        Check(app.hEdit && app.editPane == 1 && app.editIsFilter, "active search input in second pane");
+        SendMessageW(app.hEdit, EM_SETSEL, 0, -1);
+        for (wchar_t c : s) SendMessageW(app.hEdit, WM_CHAR, c, 1);
+        if (enter) SendMessageW(app.hEdit, WM_KEYDOWN, VK_RETURN, 1);
+        const auto until = GetTickCount64() + 3000;
+        while (tab.filterPending && GetTickCount64() < until) {
+            MSG msg{};
+            if (PeekMessageW(&msg, app.hwnd, WM_TIMER, WM_TIMER, PM_REMOVE)) DispatchMessageW(&msg);
+            else Sleep(2);
+        }
+        app.WaitForSnapshot();
+        app.Paint();
+    };
+    click(HitKind::PaneFilterBox);
+    type(L"报告", false);
+    Check(tab.view.recursive() && tab.view.size() == 1 && tab.PathFor(tab.view[0]) == file.wstring(),
+          "default search finds nested Chinese file after debounce");
+    shortcut(false);
+    Check(tab.recursive && app.hEdit, "Ctrl+F preserves recursive scope in active edit");
+    click(HitKind::PaneSearchScope);
+    type(L"*报告?.pdf", true);
+    Check(!tab.view.recursive() && tab.view.empty(), "local search excludes nested files");
+    shortcut(false);
+    Check(!tab.recursive && app.hEdit, "Ctrl+F preserves local scope");
+    shortcut(true);
+    app.WaitForSnapshot();
+    Check(tab.view.size() == 1 && tab.PathFor(tab.view[0]) == file.wstring(), "scope change reapplies query");
+    type(L"  ＊报告？．pdf ", true);
+    Check(tab.view.size() == 1 && tab.PathFor(tab.view[0]) == file.wstring(), "full-width wildcard entry");
+    click(HitKind::PaneSearchScope);
+    app.WaitForSnapshot();
+    auto added = f.Add(L"新增.txt");
+    std::ofstream(added) << "new";
+    type(L"新增", false);
+    Check(tab.view.size() == 1 && tab.PathFor(tab.view[0]) == added.wstring(), "external file after navigation");
+    SendMessageW(app.hEdit, WM_KEYDOWN, VK_RETURN, 1);
+    app.WaitForSnapshot();
+    auto extra = f.Add(L"新增2.txt");
+    std::ofstream(extra) << "second";
+    click(HitKind::PaneFilterBox);
+    SendMessageW(app.hEdit, WM_KEYDOWN, VK_RETURN, 1);
+    app.WaitForSnapshot();
+    Check(tab.view.size() == 2, "resubmit refreshes unchanged query");
+    click(HitKind::PaneSearchScope);
+    type(L" \u3000 ", true);
+    Check(!tab.view.recursive() && tab.query.empty() && tab.view.size() == 3, "whitespace restores directory");
+    Check(NameFilter(L"*.*").Matches(L"README") && SearchText(L"\"＊。jpg\"") == L"*.jpg", "pasted wildcard");
+    Check(Control(app, HitKind::PaneSearchScope, 1).rect.w > 32, "scope label visible");
+    auto dir = f.root;
+    // Enumerate beyond MAX_PATH even when Windows' per-machine long-path setting is disabled.
+    while (dir.wstring().size() < MAX_PATH + 10) {
+        dir /= L"0123456789abcdef0123456789abcdef";
+        auto path = f.Add(L"\\\\?\\" + dir.wstring());
+        Check(CreateDirectoryW(path.c_str(), nullptr) != FALSE, "deep search fixture");
+    }
+    auto deep = f.Add(L"\\\\?\\" + (dir / L"深层文件.md").wstring());
+    std::ofstream(deep) << "long path";
+    click(HitKind::PaneFilterBox);
+    type(L"深层*.md", true);
+    Check(tab.view.size() == 1 && FindPath(tab.PathFor(tab.view[0])) == deep.wstring(), "search beyond MAX_PATH");
+    click(HitKind::PaneFilterClear);
+    app.WaitForSnapshot();
+    app.SetLayout(1);
+}
+
 void TestWorkspace(App& app, const Fixtures& fixtures) {
     auto click = [&](HitKind kind, int index = 0) {
         auto h = Control(app, kind, index);
@@ -583,6 +677,43 @@ void TestReflow(App& app) {
     Check(pane.tab().scrollY == 0, "offscreen selection does not pull the viewport back");
 }
 
+void TestEditFrames(App& app) {
+    // Test the same Direct2D outlines used by the search and address bars at
+    // fractional origins and non-integral display scales.
+    auto old = app.brush;
+    for (UINT dpi : {96u, 120u, 144u, 192u}) {
+        constexpr UINT width = 440, height = 116;
+        ComPtr<IWICBitmap> image;
+        ComPtr<ID2D1RenderTarget> target;
+        auto props = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_DEFAULT,
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), (float)dpi, (float)dpi);
+        Check(SUCCEEDED(app.wicFactory->CreateBitmap(width, height, GUID_WICPixelFormat32bppPBGRA,
+                        WICBitmapCacheOnDemand, &image)) &&
+              SUCCEEDED(app.d2dFactory->CreateWicBitmapRenderTarget(image.Get(), props, &target)) &&
+              SUCCEEDED(target->CreateSolidColorBrush(app.pal.ink, app.brush.ReleaseAndGetAddressOf())),
+              "offscreen edit surface");
+        const RectF field{10.25f, 8.25f, 192, 40};
+        target->BeginDraw();
+        target->Clear(app.pal.card);
+        app.EditFrame(target.Get(), field, 12, true);
+        Check(SUCCEEDED(target->EndDraw()), "draw focused search field");
+        std::vector<uint32_t> pixels(width * height);
+        Check(SUCCEEDED(image->CopyPixels(nullptr, width * 4, width * height * 4, (BYTE*)pixels.data())), "read edit field");
+        auto px = [dpi](float n) { return int(std::round(n * dpi / 96)); };
+        const int x = px(field.x), y = px(field.y);
+        const auto bg = pixels[0], line = pixels[y * width + x + 50];
+        Check(bg != line && pixels[(y - 1) * width + x + 50] == bg &&
+              pixels[(y + px(1.5f)) * width + x + 50] == bg, "pixel aligned focus stroke");
+        int blended = 0;
+        for (int j = 0; j < px(12); ++j) for (int i = 0; i < px(12); ++i) {
+            auto color = pixels[(y + j) * width + x + i];
+            if (color != bg && color != line) ++blended;
+        }
+        Check(blended > 10, "smooth search corners");
+    }
+    app.brush = old;
+}
+
 void TestNamePrompt(App& app) {
     for (bool rename : {false, true}) {
         const int size = rename ? 18 : 13;
@@ -634,6 +765,31 @@ void TestNamePrompt(App& app) {
             MapWindowPoints(nullptr, window, (POINT*)&bounds, 2);
             Check(bounds.left >= 0 && bounds.right <= rc.right && bounds.top >= 0 && bounds.bottom <= rc.bottom,
                   "prompt controls fit");
+        }
+        // Inspect the actual field rather than inferring its quality from a button.
+        for (int dpi : {96, 120, 144, 192}) {
+            auto px = [dpi](int v) { return MulDiv(v, dpi, 96); };
+            RECT bounds{0, 0, px(440), px(210)};
+            SendMessageW(window, WM_DPICHANGED, MAKEWPARAM(dpi, dpi), (LPARAM)&bounds);
+            HDC frame = GetDC(window);
+            HDC canvas = CreateCompatibleDC(frame);
+            auto surface = CreateCompatibleBitmap(frame, bounds.right, bounds.bottom);
+            ReleaseDC(window, frame);
+            auto prev = SelectObject(canvas, surface);
+            SendMessageW(window, WM_PRINTCLIENT, (WPARAM)canvas, PRF_CLIENT);
+            const auto background = GetPixel(canvas, 0, 0);
+            const auto border = GetPixel(canvas, px(80), px(49));
+            int shades = 0;
+            bool symmetric = true;
+            for (int y = 0; y < px(11); ++y) for (int x = 0; x < px(11); ++x) {
+                const auto c = GetPixel(canvas, px(22) + x, px(49) + y);
+                symmetric &= c == GetPixel(canvas, px(398) - 1 - x, px(49) + y);
+                if (c != border && c != background) ++shades;
+            }
+            SelectObject(canvas, prev);
+            DeleteObject(surface);
+            DeleteDC(canvas);
+            Check(border != background && symmetric && shades > 10, "smooth symmetric name field");
         }
         SendMessageW(window, WM_COMMAND, rename ? IDOK : IDCANCEL, 0);
         Check(!IsWindow(window), "close native prompt without filesystem changes");
@@ -737,11 +893,13 @@ int wmain(int argc, wchar_t** argv) {
         Check(app.Init(GetModuleHandleW(nullptr), L"", false), "window creation");
         TestOrientation(app.wicFactory.Get());
         TestIconFrames(app.wicFactory.Get());
+        TestSearchInput(app);
         TestSearchAndGif(app);
         TestApp(app, fixture);
         TestAccessibleControls(app);
         TestWorkspace(app, fixture);
         TestReflow(app);
+        TestEditFrames(app);
         TestNamePrompt(app);
         app.Shutdown();
         puts("PASS: view, selection, queue, caches, EXIF, preview, navigation, minimize/restore, keyboard, UI Automation, themes, responsive layouts, reflow, prompts, recursive search, GIF playback");

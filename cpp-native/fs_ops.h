@@ -9,6 +9,7 @@
 #include <wrl/client.h>
 
 #include <string>
+#include <string_view>
 #include <vector>
 #include <algorithm>
 #include <unordered_map>
@@ -36,27 +37,53 @@ inline std::wstring ToLower(std::wstring s) {
     return s;
 }
 
-inline bool ContainsICase(const std::wstring& hay, const std::wstring& needle) {
+inline bool ContainsICase(std::wstring_view hay, std::wstring_view needle) {
     if (needle.empty()) return true;
     if (needle.size() > hay.size()) return false;
     return FindStringOrdinal(FIND_FROMSTART, hay.data(), (int)hay.size(),
                              needle.data(), (int)needle.size(), TRUE) >= 0;
 }
 
+// Normalise the query, never the file name or the native EDIT's in-progress IME text.
+inline std::wstring SearchText(std::wstring_view text) {
+    constexpr wchar_t spaces[] = L" \t\r\n\u3000";
+    auto first = text.find_first_not_of(spaces);
+    if (first == text.npos) return {};
+    text = text.substr(first, text.find_last_not_of(spaces) - first + 1);
+    if (text.size() >= 2 && text.front() == L'"' && text.back() == L'"')
+        text = text.substr(1, text.size() - 2);
+    std::wstring result(text);
+    const bool glob = text.find_first_of(L"*?＊？") != text.npos;
+    for (auto& c : result) {
+        if (c == L'＊') c = L'*';
+        else if (c == L'？') c = L'?';
+        else if (glob && (c == L'．' || c == L'。')) c = L'.';
+    }
+    return result;
+}
+
 // Plain text is a substring. Wildcards match the whole leaf name.
 // Only the last star needs a retry position. No recursion or per-name allocation.
 class NameFilter {
     std::wstring pattern;
-    bool wildcard;
-    static size_t Next(const std::wstring& s, size_t i) {
+    bool wildcard, suffix;
+    static size_t Next(std::wstring_view s, size_t i) {
         return i + (IS_HIGH_SURROGATE(s[i]) && i + 1 < s.size() && IS_LOW_SURROGATE(s[i+1]) ? 2 : 1);
     }
 public:
     explicit NameFilter(const std::wstring& query)
-        : pattern(query), wildcard(query.find_first_of(L"*?") != std::wstring::npos) {}
+        : pattern(query == L"*.*" ? L"*" : query),
+          wildcard(pattern.find_first_of(L"*?") != std::wstring::npos),
+          suffix(pattern.starts_with(L'*') && pattern.find_first_of(L"*?", 1) == std::wstring::npos) {}
 
-    bool Matches(const std::wstring& name) const {
+    bool Matches(std::wstring_view name) const {
         if (!wildcard) return ContainsICase(name, pattern);
+        if (suffix) {
+            const size_t length = pattern.size() - 1;
+            return !length || (name.size() >= length &&
+                CompareStringOrdinal(name.data() + name.size() - length, (int)length,
+                                     pattern.data() + 1, (int)length, TRUE) == CSTR_EQUAL);
+        }
         size_t i = 0, j = 0, resume = std::wstring::npos, retry = 0;
         while (i < name.size()) {
             if (j < pattern.size()) {
@@ -206,11 +233,19 @@ struct Entry {
     }
 };
 
+inline std::wstring FindPath(std::wstring path) {
+    if (path.size() >= MAX_PATH && !path.starts_with(L"\\\\?\\") && !path.starts_with(L"\\\\.\\")) {
+        if (path.starts_with(L"\\\\")) return L"\\\\?\\UNC\\" + path.substr(2);
+        if (path[1] == L':' && path[2] == L'\\') return L"\\\\?\\" + path;
+    }
+    return path;
+}
+
 inline bool ReadDirectory(const std::wstring& dir, std::vector<Entry>& out, std::wstring& err, std::stop_token cancel = {},
-                          const NameFilter* query = nullptr, std::vector<std::wstring>* pending = nullptr) {
+                          const NameFilter* query = nullptr, std::deque<std::wstring>* pending = nullptr) {
     out.clear();
     err.clear();
-    std::wstring pattern = JoinPath(dir, L"*");
+    std::wstring pattern = FindPath(JoinPath(dir, L"*"));
     WIN32_FIND_DATAW fd{};
     HANDLE h = FindFirstFileExW(pattern.c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
     if (h == INVALID_HANDLE_VALUE) {
@@ -227,12 +262,14 @@ inline bool ReadDirectory(const std::wstring& dir, std::vector<Entry>& out, std:
         if (cancel.stop_requested()) return false;
         if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
         if (fd.dwFileAttributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) continue;
+        const bool folder = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        // Cloud placeholders can be directories too. Never descend through a junction or symlink.
+        const bool link = (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && IsReparseTagNameSurrogate(fd.dwReserved0);
+        if (pending && folder && !link) pending->push_back(JoinPath(dir, fd.cFileName));
+        if (query && !query->Matches(fd.cFileName)) continue;
         Entry e;
         e.name = fd.cFileName;
-        e.folder = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-        if (pending && e.folder && !(fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
-            pending->push_back(JoinPath(dir, e.name));
-        if (query && !query->Matches(e.name)) continue;
+        e.folder = folder;
         e.ext = e.folder ? L"" : GetExtLower(e.name);
         e.bytes = e.folder ? 0 : (((uint64_t)fd.nFileSizeHigh << 32) | fd.nFileSizeLow);
         e.modKey = (((uint64_t)fd.ftLastWriteTime.dwHighDateTime << 32) | fd.ftLastWriteTime.dwLowDateTime);

@@ -33,6 +33,23 @@ inline D2D1_COLOR_F WithAlpha(D2D1_COLOR_F color, float alpha) {
     return color;
 }
 
+inline HFONT EditFont(int size, int dpi) {
+    return CreateFontW(-MulDiv(size, dpi, 96), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                       DEFAULT_CHARSET, OUT_TT_ONLY_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
+                       DEFAULT_PITCH, L"Microsoft YaHei UI");
+}
+
+inline int EditHeight(HWND edit, HFONT font, int fallback) {
+    HDC dc = GetDC(edit);
+    if (!dc) return fallback;
+    auto old = SelectObject(dc, font);
+    TEXTMETRICW metric{};
+    const int height = GetTextMetricsW(dc, &metric) ? metric.tmHeight : fallback;
+    SelectObject(dc, old);
+    ReleaseDC(edit, dc);
+    return height;
+}
+
 struct Theme {
     const wchar_t* name;
     uint32_t light, lightHover, lightSelection, dark, darkHover, darkSelection;
