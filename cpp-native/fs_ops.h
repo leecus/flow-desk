@@ -241,9 +241,8 @@ inline std::wstring FindPath(std::wstring path) {
     return path;
 }
 
-inline bool ReadDirectory(const std::wstring& dir, std::vector<Entry>& out, std::wstring& err, std::stop_token cancel = {},
-                          const NameFilter* query = nullptr, std::deque<std::wstring>* pending = nullptr) {
-    out.clear();
+template<class Visit>
+inline bool EnumerateDirectory(const std::wstring& dir, std::wstring& err, std::stop_token cancel, Visit&& visit) {
     err.clear();
     std::wstring pattern = FindPath(JoinPath(dir, L"*"));
     WIN32_FIND_DATAW fd{};
@@ -262,26 +261,30 @@ inline bool ReadDirectory(const std::wstring& dir, std::vector<Entry>& out, std:
         if (cancel.stop_requested()) return false;
         if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
         if (fd.dwFileAttributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) continue;
-        const bool folder = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-        // Cloud placeholders can be directories too. Never descend through a junction or symlink.
-        const bool link = (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && IsReparseTagNameSurrogate(fd.dwReserved0);
-        if (pending && folder && !link) pending->push_back(JoinPath(dir, fd.cFileName));
-        if (query && !query->Matches(fd.cFileName)) continue;
+        visit(fd);
+    } while (FindNextFileW(h, &fd));
+    if (GetLastError() != ERROR_NO_MORE_FILES) {
+        err = L"目录读取中断，请刷新";
+        return false;
+    }
+    return true;
+}
+
+inline bool ReadDirectory(const std::wstring& dir, std::vector<Entry>& out, std::wstring& err,
+                          std::stop_token cancel = {}) {
+    out.clear();
+    bool ok = EnumerateDirectory(dir, err, cancel, [&](const WIN32_FIND_DATAW& fd) {
         Entry e;
         e.name = fd.cFileName;
-        e.folder = folder;
+        e.folder = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
         e.ext = e.folder ? L"" : GetExtLower(e.name);
         e.bytes = e.folder ? 0 : (((uint64_t)fd.nFileSizeHigh << 32) | fd.nFileSizeLow);
         e.modKey = (((uint64_t)fd.ftLastWriteTime.dwHighDateTime << 32) | fd.ftLastWriteTime.dwLowDateTime);
         e.kind = KindFor(e.folder, e.ext);
         out.push_back(std::move(e));
-    } while (FindNextFileW(h, &fd));
-    if (GetLastError() != ERROR_NO_MORE_FILES) {
-        err = L"目录读取中断，请刷新";
-        out.clear();
-        return false;
-    }
-    return true;
+    });
+    if (!ok) out.clear();
+    return ok;
 }
 
 struct DriveItem {

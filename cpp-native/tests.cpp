@@ -54,6 +54,165 @@ struct Fixtures {
     }
 };
 
+void TestSearchPages() {
+    auto matches = std::make_shared<SearchResults>();
+    TabState tab;
+    tab.path = L"C:\\";
+    DirectoryView live;
+    live.partial = true;
+    live.query = L"*";
+    auto directory = [](int i) {
+        return std::wstring(i % 19 == 0 ? L"C:\\短" : L"C:\\非常长的公共目录\\子文件夹") + std::to_wstring(i);
+    };
+    for (int i = 0; i < 12000; ++i) {
+        auto parent = matches->AddParent(directory(i));
+        WIN32_FIND_DATAW file{};
+        swprintf_s(file.cFileName, L"中文名称%05d.txt", i);
+        file.nFileSizeLow = 12000 - i;
+        file.ftLastWriteTime.dwLowDateTime = i;
+        matches->Append(file, parent);
+        if (i == 4095) {
+            live.results = std::make_shared<SearchResults>(*matches);
+            tab.ReplaceView(live);
+            tab.Select(i);
+        }
+    }
+    Check(tab.view.size() == 4096 && tab.IsSelected(4095), "partial snapshot remains unchanged");
+    live.results = std::make_shared<SearchResults>(*matches);
+    tab.ReplaceView(live);
+    Check(tab.view.size() == 12000 && tab.IsSelected(4095), "publish after first 4096 results");
+    live.partial = false;
+    Check(FilterAndSort(live, L"*", {2, false}), "sort packed rows");
+    tab.ReplaceView(live);
+    Check(tab.focusIdx == 12000 - 4096 && tab.IsSelected(tab.focusIdx), "selection follows final order");
+    for (int i = 0; i < 12000; ++i) {
+        auto e = tab.view[11999 - i];
+        Check(e.modKey == i && e.ext == L".txt" && tab.ParentFor(e) == directory(i), "packed metadata and path prefix");
+    }
+    tab.selected.All(tab.view);
+    Check(tab.selected.size() == 12000 && tab.IsSelected(11999), "select all packed results");
+    WIN32_FIND_DATAW extra{};
+    wcscpy_s(extra.cFileName, L"extra");
+    while (matches->size() < 66000) matches->Append(extra, 0);
+    DirectoryView broad;
+    broad.results = matches;
+    Check(FilterAndSort(broad, L"*", {2, true}) && broad.size() == 66000 &&
+          broad[0].bytes == 12000 && broad[11999].bytes == 1 &&
+          broad.Id(12000) == 12000 && broad.Id(65999) == 65999, "parallel sort preserves ID tie break");
+}
+
+struct ZipMember {
+    std::string name, data;
+    uint32_t attributes = 0;
+    bool corrupt = false, encrypted = false, deflated = false;
+};
+
+// Generate test archives independently of the read-only ZIP library.
+void WriteZip(const fs::path& to, std::initializer_list<ZipMember> members) {
+    std::string files, directory;
+    auto put = [](std::string& dst, uint32_t value, int bytes = 2) {
+        while (bytes--) { dst += char(value & 255); value >>= 8; }
+    };
+    for (auto& m : members) {
+        std::string packed = m.data;
+        if (m.deflated) {
+            // Raw DEFLATE fixture for 128 KiB of 'Z', larger than an output chunk.
+            packed.assign("\xed\xc1\x31\x01\x00\x00\x00\xc2\xa0\x9e\xeb\x1f\xc4\xc3\x1a\x40\x01", 17);
+            packed.resize(145);
+            packed[143] = '\xdc';
+        }
+        const uint32_t offset = (uint32_t)files.size();
+        auto crc = (uint32_t)mz_crc32(0, (const unsigned char*)m.data.data(), m.data.size());
+        for (auto dst : {&files, &directory}) {
+            const bool central = dst == &directory;
+            put(*dst, central ? 0x02014b50 : 0x04034b50, 4);
+            if (central) put(*dst, 0x0314);
+            put(*dst, 20);
+            put(*dst, m.encrypted ? 0x801 : 0x800);
+            put(*dst, m.deflated ? 8 : 0);
+            put(*dst, 0x56210000, 4);
+            put(*dst, m.corrupt ? crc ^ 1u : crc, 4);
+            put(*dst, (uint32_t)packed.size(), 4);
+            put(*dst, (uint32_t)m.data.size(), 4);
+            put(*dst, (uint32_t)m.name.size());
+            put(*dst, 0);
+            if (central) {
+                put(*dst, 0, 4); put(*dst, 0);
+                put(*dst, m.attributes, 4);
+                put(*dst, offset, 4);
+            }
+            *dst += m.name;
+            if (!central) *dst += packed;
+        }
+    }
+    const uint32_t offset = (uint32_t)files.size();
+    files += directory;
+    put(files, 0x06054b50, 4); put(files, 0, 4);
+    put(files, (uint32_t)members.size()); put(files, (uint32_t)members.size());
+    put(files, (uint32_t)directory.size(), 4); put(files, offset, 4); put(files, 0);
+    std::ofstream(to, std::ios::binary).write(files.data(), files.size());
+}
+
+void TestZip(App& app) {
+    Fixtures f;
+    auto path = f.Add(L"资料.ZIP");
+    const auto root = f.root.wstring();
+    auto existing = f.Add(L"资料");
+    fs::create_directory(existing);
+    std::ofstream(f.Add(L"资料\\保留.txt")) << "keep";
+    auto blocked = [&] {
+        ZipProgress progress;
+        Check(!unzip::Extract(path.wstring(), root, progress).error.empty(), "unsafe or corrupted ZIP rejected");
+        for (auto& e : fs::directory_iterator(f.root))
+            Check(e.path() == path || e.path() == existing, "no partial output left behind");
+    };
+    for (const char* bad : {"../escape", "foo\\..\\escape", "/absolute", "C:/drive", "a:stream", "NUL.txt", "x. /y"}) {
+        WriteZip(path, {{"ok.txt", "written first"}, {bad, "bad"}});
+        blocked();
+    }
+    WriteZip(path, {{"link", "dest", 0120777u << 16}});
+    blocked();
+    WriteZip(path, {{"encrypted", "data", 0, false, true}});
+    blocked();
+    WriteZip(path, {{"bad.txt", "bad crc", 0, true}});
+    blocked();
+    WriteZip(path, {{"same", "one"}, {"same", "two"}});
+    blocked();
+    std::ofstream(path) << "not a ZIP";
+    blocked();
+    const std::string data(131072, 'Z');
+    WriteZip(path, {{"./目录/空/", ""}, {"目录/内容.txt", "sample"}, {"zero", ""}, {"large.bin", data, 0, false, false, true}});
+    std::stop_source stop;
+    stop.request_stop();
+    ZipProgress progress;
+    Check(unzip::Extract(path.wstring(), root, progress, stop.get_token()).cancelled, "cancel ZIP");
+    app.SetLayout(1);
+    app.NavigatePane(0, root);
+    app.WaitForSnapshot();
+    auto& tab = app.panes[0].tab();
+    Check(tab.view.size() == 2 && !App::CanExtract(tab.view[0]) && App::CanExtract(tab.view[1]), "ZIP menu availability");
+    tab.Select(1);
+    app.ActionExtract(0, false);
+    Check(app.extraction.Busy(), "ZIP background worker");
+    const auto until = GetTickCount64() + 5000;
+    while (app.extraction.Busy() && GetTickCount64() < until) {
+        SendMessageW(app.hwnd, WM_TIMER, ZIP_TIMER, 0);
+        Sleep(2);
+    }
+    app.WaitForSnapshot();
+    auto out = f.Add(L"资料 (2)");
+    f.Add(L"资料 (2)\\目录");
+    Check(fs::is_directory(f.Add(L"资料 (2)\\目录\\空")), "empty ZIP directory");
+    auto contents = f.Add(L"资料 (2)\\目录\\内容.txt");
+    auto zero = f.Add(L"资料 (2)\\zero");
+    auto large = f.Add(L"资料 (2)\\large.bin");
+    Check(fs::file_size(existing / L"保留.txt") == 4 && fs::file_size(contents) == 6 && fs::file_size(zero) == 0,
+          "ZIP preserves existing files and extracts Chinese names");
+    std::ifstream stream(large, std::ios::binary);
+    std::string actual((std::istreambuf_iterator<char>(stream)), {});
+    Check(actual == data && app.SelectedPaths(0) == std::vector<std::wstring>{out.wstring()}, "ZIP stream and selected result");
+}
+
 void TestSearchAndGif(App& app) {
     Fixtures f;
     fs::create_directory(f.Add(L"甲"));
@@ -103,8 +262,14 @@ void TestSearchAndGif(App& app) {
     app.WaitForSnapshot();
     Check(tab.view.size() == 1 && tab.PathFor(tab.view[0]) == root.wstring(), "local wildcard");
     app.SetSearchScope(0, true);
+    app.HandleClick({{}, HitKind::PaneSortCol, 0, 2}, false, false, false);
     app.WaitForSnapshot();
-    Check(tab.view.size() == 2 && tab.PathFor(tab.view[1]) == nested.wstring(), "recursive search with duplicate names");
+    Check(tab.view.sort.column == 2 && tab.view.size() == 2 && tab.PathFor(tab.view[1]) == nested.wstring(),
+          "sort during recursive search with duplicate names");
+    const auto packed = tab.view.results;
+    app.HandleClick({{}, HitKind::PaneSortCol, 0, 0}, false, false, false);
+    app.WaitForSnapshot();
+    Check(tab.view.results == packed && tab.view.sort.column == 0, "resorting reuses search pages");
     tab.Select(1);
     app.showPreview = true;
     app.UpdatePreview();
@@ -796,6 +961,49 @@ void TestNamePrompt(App& app) {
     }
 }
 
+// One process per query. Only names and metadata are enumerated. No paths
+// or contents are logged, and rendering/thumbnail costs are excluded.
+int BenchmarkSearch(const std::wstring& folder, const std::wstring& query) {
+    using Clock = std::chrono::steady_clock;
+    auto memory = [] {
+        PROCESS_MEMORY_COUNTERS_EX m{};
+        GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS*)&m, sizeof(m));
+        return m;
+    };
+    const double mib = 1024. * 1024.;
+    DirectoryEngine engine;
+    HWND sink = CreateWindowW(L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, nullptr, nullptr);
+    Check(sink != nullptr, "benchmark message sink");
+    engine.Start(sink);
+    const auto base = memory().PrivateUsage;
+    const auto start = Clock::now();
+    auto elapsed = [&] { return std::chrono::duration<double, std::milli>(Clock::now() - start).count(); };
+    double first = 0;
+    size_t peak = base;
+    DirectoryView view;
+    bool complete = false;
+    engine.Request(0, folder, {}, query, {}, true);
+    for (;;) {
+        peak = std::max(peak, memory().PrivateUsage);
+        if (auto reply = engine.Take(0)) {
+            if (!reply->error.empty()) break;
+            view = std::move(reply->view);
+            if (!first && !view.empty()) first = elapsed();
+            if (!view.partial) { complete = true; break; }
+        }
+        if (elapsed() > 180000 || (peak - base) / mib > 320) break;
+        Sleep(5);
+    }
+    const auto duration = elapsed();
+    const auto last = memory();
+    printf("search complete=%d matches=%zu first=%.1f ms total=%.1f ms private delta peak=%.2f MiB final=%.2f MiB process peak WS=%.2f MiB skipped=%d\n",
+           complete, view.size(), first, duration, (std::max(peak, last.PrivateUsage) - base) / mib,
+           (double(last.PrivateUsage) - base) / mib, last.PeakWorkingSetSize / mib, view.skipped);
+    engine.Stop();
+    DestroyWindow(sink);
+    return complete ? 0 : 1;
+}
+
 // Optional read-only benchmark for an image/video folder. Use a separate
 // process per folder so the working set and peak measure a single workload.
 void BenchmarkGallery(App& app, const fs::path& dir) {
@@ -876,6 +1084,8 @@ void BenchmarkGallery(App& app, const fs::path& dir) {
 int wmain(int argc, wchar_t** argv) {
     App app;
     try {
+        if (argc == 4 && wcscmp(argv[1], L"--search-bench") == 0)
+            return BenchmarkSearch(argv[2], SearchText(argv[3]));
         if (argc == 3 && wcscmp(argv[1], L"--gallery-bench") == 0) {
             SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             Check(app.Init(GetModuleHandleW(nullptr), L"", false), "benchmark window");
@@ -884,6 +1094,7 @@ int wmain(int argc, wchar_t** argv) {
             return 0;
         }
         TestView();
+        TestSearchPages();
         TestCache();
         Fixtures fixture;
         std::ofstream(fixture.Add(L"A.txt")) << "first";
@@ -893,6 +1104,7 @@ int wmain(int argc, wchar_t** argv) {
         Check(app.Init(GetModuleHandleW(nullptr), L"", false), "window creation");
         TestOrientation(app.wicFactory.Get());
         TestIconFrames(app.wicFactory.Get());
+        TestZip(app);
         TestSearchInput(app);
         TestSearchAndGif(app);
         TestApp(app, fixture);
@@ -902,7 +1114,7 @@ int wmain(int argc, wchar_t** argv) {
         TestEditFrames(app);
         TestNamePrompt(app);
         app.Shutdown();
-        puts("PASS: view, selection, queue, caches, EXIF, preview, navigation, minimize/restore, keyboard, UI Automation, themes, responsive layouts, reflow, prompts, recursive search, GIF playback");
+        puts("PASS: view, selection, queue, caches, EXIF, preview, navigation, minimize/restore, keyboard, UI Automation, themes, responsive layouts, reflow, prompts, recursive search, packed results, ZIP extraction, GIF playback");
         return 0;
     } catch (const std::exception& e) {
         fprintf(stderr, "FAIL: %s\n", e.what());

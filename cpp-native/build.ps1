@@ -26,8 +26,14 @@ call "$vc" >nul
 cd /d "$dir"
 rc /nologo /fo "$outDir\app.res" "$dir\app.rc"
 if errorlevel 1 exit /b 1
+pushd "$outDir"
+cl /nologo /O2 /GL /MT /W3 /utf-8 /DNDEBUG /D_CRT_SECURE_NO_WARNINGS /c ^
+  "$dir\third_party\miniz\miniz.c" "$dir\third_party\miniz\miniz_tinfl.c" "$dir\third_party\miniz\miniz_zip.c"
+if errorlevel 1 exit /b 1
+popd
 cl /nologo /std:c++20 /O2 /GL /MT /EHsc /W3 /utf-8 /DUNICODE /D_UNICODE /DNDEBUG ^
   "$dir\$source" "$outDir\app.res" ^
+  "$outDir\miniz.obj" "$outDir\miniz_tinfl.obj" "$outDir\miniz_zip.obj" ^
   /Fo"$outDir\$target.obj" /Fe"$outDir\$target.exe" ^
   /link /SUBSYSTEM:$subsystem /LTCG /OPT:REF /OPT:ICF ^
   d2d1.lib dwrite.lib windowscodecs.lib dwmapi.lib shell32.lib ole32.lib oleaut32.lib oleacc.lib uiautomationcore.lib uuid.lib comctl32.lib user32.lib gdi32.lib shlwapi.lib uxtheme.lib

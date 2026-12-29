@@ -23,6 +23,7 @@
 #include "prompt.h"
 #include "directory.h"
 #include "thumbnails.h"
+#include "zip_task.h"
 
 using Microsoft::WRL::ComPtr;
 using namespace fd;
@@ -34,6 +35,7 @@ constexpr UINT_PTR THUMB_TIMER = 700;
 constexpr UINT_PTR TRIM_TIMER = 701;
 constexpr UINT_PTR MOTION_TIMER = 702;
 constexpr UINT_PTR GIF_TIMER = 703;
+constexpr UINT_PTR ZIP_TIMER = 704;
 constexpr UINT_PTR FILTER_TIMER = 710; // one per pane
 constexpr float ToolbarHeight = 56.0f;
 constexpr float FilterInset = 34.0f;
@@ -67,7 +69,7 @@ public:
     void All(const DirectoryView& view) {
         Clear();
         if (view.empty()) return;
-        bits_.resize(view.source->size());
+        bits_.resize(view.total());
         if (view.visible == view.order) std::fill(bits_.begin(), bits_.end(), true);
         else for (auto id : *view.visible) bits_[id] = true;
         count_ = view.size();
@@ -92,10 +94,12 @@ struct TabState {
     int anchorIdx = -1;
     int focusIdx = -1;
 
-    const std::wstring& ParentFor(const Entry& e) const {
-        return e.parentIndex ? view.parents->at(e.parentIndex - 1) : path;
+    std::wstring ParentFor(const Entry& e) const {
+        return e.parentIndex ? view.results->Parent(e.parentIndex) : path;
     }
-    std::wstring PathFor(const Entry& e) const { return JoinPath(ParentFor(e), e.name); }
+    std::wstring PathFor(const Entry& e) const {
+        return e.parentIndex ? JoinPath(ParentFor(e), e.name) : JoinPath(path, e.name);
+    }
     std::wstring DisplayName(const Entry& e) const {
         if (!e.parentIndex) return e.name;
         const auto& parent = ParentFor(e);
@@ -126,7 +130,7 @@ struct TabState {
             auto remap = [&](int row) { return (size_t)row < view.size() ? next.FindRow(view.Id(row)) : -1; };
             focusIdx = remap(focusIdx);
             anchorIdx = remap(anchorIdx);
-        } else if (view.source != next.source || view.query != next.query) {
+        } else if (view.source != next.source || view.results != next.results || view.query != next.query) {
             ClearSelection();
             scrollY = 0;
         } else if (view.visible != next.visible) {
@@ -151,6 +155,7 @@ struct TabState {
 
 struct PaneState {
     std::vector<TabState> tabs;
+    std::wstring selectOnLoad;
     int currentTab = 0;
     uint64_t revision = 0;
     bool tiles = false;
@@ -212,6 +217,7 @@ public:
     bool showPreview = false;
     float splitV = 0.5f, splitH = 0.5f;
     int activePane = 0;
+    int menuPane = -1;
     PaneState panes[4];
     struct QuickLink { Icon icon; std::wstring name, path; };
     std::vector<QuickLink> quickLinks;
@@ -290,6 +296,7 @@ public:
     ComPtr<ID2D1BitmapBrush> imageBrush;
     DirectoryEngine directories;
     ThumbEngine thumbs;
+    ZipTask extraction;
 
     Palette pal{};
     bool comInitialized = false;
@@ -370,6 +377,7 @@ public:
     }
 
     void Shutdown() {
+        extraction.Stop();
         directories.Stop();
         thumbs.Stop();
         if (hEdit && IsWindow(hEdit)) CloseInlineEdit(false);
@@ -468,6 +476,7 @@ public:
         KillTimer(hwnd, FILTER_TIMER + idx);
         directories.Cancel(idx);
         panes[idx].tab().Release();
+        panes[idx].selectOnLoad.clear();
         ++panes[idx].revision;
     }
 
@@ -485,12 +494,12 @@ public:
         KillTimer(hwnd, FILTER_TIMER + idx);
         if (idx >= layoutCount) return;
         auto& tab = panes[idx].tab();
-        tab.filterPending = false;
-        if (tab.view.partial) {
-            tab.Release();
-            ++panes[idx].revision;
-            if (idx == activePane) UpdatePreview();
+        if (tab.DeepSearch() && tab.loading && !tab.filterPending) {
+            directories.UpdateSearchSort(idx, tab.sort);
+            Invalidate();
+            return;
         }
+        tab.filterPending = false;
         tab.loading = true;
         directories.Request(idx, tab.path, tab.view, tab.query, tab.sort, tab.recursive);
         Invalidate();
@@ -525,7 +534,7 @@ public:
     }
 
     void DirectoryReady(int idx) {
-        if (idx < 0 || idx > DirectoryEngine::Drives) return;
+        if (idx < 0 || idx > DirectoryEngine::Drives || idx == menuPane) return;
         auto result = directories.Take(idx);
         if (!result) return;
         if (idx == DirectoryEngine::Drives) {
@@ -536,9 +545,24 @@ public:
         if (idx >= layoutCount) return;
         auto& pane = panes[idx];
         auto& tab = pane.tab();
+        if (result->view.recursive() && !result->view.partial && result->view.sort != tab.sort) {
+            // The user clicked a header during the final sort. Reuse the complete
+            // result set instead of walking the disk again.
+            directories.Request(idx, tab.path, result->view, tab.query, tab.sort, true);
+            return;
+        }
         tab.loading = result->view.partial;
         tab.errorMsg = std::move(result->error);
         tab.ReplaceView(std::move(result->view));
+        if (!pane.selectOnLoad.empty() && !tab.loading) {
+            if (tab.view.source && tab.query.empty()) {
+                for (size_t i = 0; i < tab.view.size(); ++i) {
+                    const auto& file = (*tab.view.source)[tab.view.Id(i)];
+                    if (file.folder && file.name == pane.selectOnLoad) { tab.Select((int)i); break; }
+                }
+            }
+            pane.selectOnLoad.clear();
+        }
         ++pane.revision;
         if (idx == activePane) UpdatePreview();
         RevealFocus(idx);
@@ -651,27 +675,28 @@ public:
         std::vector<std::wstring> paths;
         if (tab.selected.empty()) return paths;
         paths.reserve(tab.selected.size());
-        if (const auto* e = PrimarySelection(idx)) paths.push_back(tab.PathFor(*e));
+        if (auto e = PrimarySelection(idx)) paths.push_back(tab.PathFor(*e));
         else for (size_t row = 0; row < tab.view.size(); ++row)
             if (tab.IsSelected((int)row)) paths.push_back(tab.PathFor(tab.view[row]));
         return paths;
     }
 
-    const Entry* PrimarySelection(int idx) const {
+    std::optional<Entry> PrimarySelection(int idx) const {
         const auto& t = panes[idx].tab();
-        if (t.selected.size() != 1 || !t.view.source) return nullptr;
+        if (t.selected.size() != 1) return {};
         const auto id = t.selected.Single();
-        return id < t.view.source->size() ? &(*t.view.source)[id] : nullptr;
+        if (id >= t.view.total()) return {};
+        return t.view.ById(id);
     }
 
     void UpdatePreview() {
-        const auto* e = showPreview && !minimized ? PrimarySelection(activePane) : nullptr;
+        const auto e = showPreview && !minimized ? PrimarySelection(activePane) : std::nullopt;
         auto path = e ? panes[activePane].tab().PathFor(*e) : std::wstring{};
         if (e && hasPreviewEntry && previewPath == path && previewEntry.modKey == e->modKey &&
             previewEntry.bytes == e->bytes && previewEntry.folder == e->folder) return;
         KillTimer(hwnd, GIF_TIMER);
         previewPath = std::move(path);
-        hasPreviewEntry = e != nullptr;
+        hasPreviewEntry = e.has_value();
         previewEntry = e ? *e : Entry{};
         previewBitmap.Reset();
         previewPixels = {};
@@ -694,8 +719,57 @@ public:
     }
 
     // File actions
+    static bool CanExtract(const std::optional<Entry>& file) {
+        return file && !file->folder && file->ext == L".zip";
+    }
+
+    void ActionExtract(int idx, bool choose) {
+        const auto entry = PrimarySelection(idx);
+        if (extraction.Busy() || !CanExtract(entry)) return;
+        const auto& tab = panes[idx].tab();
+        auto path = tab.PathFor(*entry);
+        auto parent = tab.ParentFor(*entry);
+        if (choose) parent = ChooseZipParent(hwnd, parent, entry->name);
+        if (parent.empty()) return;
+        if (!SetTimer(hwnd, ZIP_TIMER, 120, nullptr) || !extraction.Start(idx, std::move(path), std::move(parent))) {
+            KillTimer(hwnd, ZIP_TIMER);
+            MessageBoxW(hwnd, L"无法启动解压任务。", L"FlowDesk", MB_OK | MB_ICONWARNING);
+        }
+    }
+
+    void CheckExtraction() {
+        if (menuPane >= 0) return;
+        auto completed = extraction.Poll(hwnd);
+        if (!completed) return;
+        KillTimer(hwnd, ZIP_TIMER);
+        if (completed->cancelled) return;
+        if (!completed->error.empty()) {
+            if (IsWindowVisible(hwnd))
+                MessageBoxW(hwnd, completed->error.c_str(), L"解压失败", MB_OK | MB_ICONWARNING);
+            else OutputDebugStringW(completed->error.c_str());
+            return;
+        }
+        const int origin = extraction.pane;
+        const auto selected = origin == activePane ? PrimarySelection(origin) : std::nullopt;
+        const bool reveal = !hEdit && selected && panes[origin].tab().PathFor(*selected) == extraction.source;
+        const auto name = ShortName(completed->folder);
+        // Do not rerun whole-drive searches or change a pane the user navigated away from.
+        bool shown = false;
+        for (int i = 0; i < layoutCount; ++i) {
+            auto& tab = panes[i].tab();
+            if (!tab.query.empty() || !EqualsICase(tab.path, extraction.parent)) continue;
+            ReloadPane(i);
+            if (reveal && i == origin) {
+                panes[i].selectOnLoad = name;
+                shown = true;
+            }
+        }
+        if (reveal && !shown) NewTab(origin, completed->folder);
+        directories.RefreshDrives();
+    }
+
     void ActionOpen(int idx) {
-        const Entry* e = PrimarySelection(idx);
+        const auto e = PrimarySelection(idx);
         if (!e) return;
         auto path = panes[idx].tab().PathFor(*e);
         if (e->folder) NavigatePane(idx, std::move(path));
@@ -711,7 +785,7 @@ public:
     }
 
     void ActionNewFolder(int idx) {
-        if (!panes[idx].tab().view.source) return;
+        if (!panes[idx].tab().view.loaded()) return;
         std::wstring name = L"新建文件夹";
         if (!NamePrompt(NamePrompt::Action::NewFolder, pal, dark, textSize).Show(hwnd, name)) return;
         if (!ValidName(name)) return;
@@ -724,7 +798,7 @@ public:
     }
 
     void ActionRename(int idx) {
-        const Entry* e = PrimarySelection(idx);
+        const auto e = PrimarySelection(idx);
         if (!e) return;
         const auto directory = panes[idx].tab().ParentFor(*e);
         const auto original = e->name;
@@ -758,7 +832,7 @@ public:
 
     void ActionPaste(int idx) {
         const auto& t = panes[idx].tab();
-        if (t.view.source && ClipboardPasteFiles(hwnd, t.path)) RefreshVisiblePanes();
+        if (t.view.loaded() && ClipboardPasteFiles(hwnd, t.path)) RefreshVisiblePanes();
     }
 
     // Inline Win32 EDIT for address / filter
@@ -994,9 +1068,9 @@ public:
         case HitKind::CmdCut: case HitKind::CmdCopy: case HitKind::CmdDelete:
             return !tab.selected.empty();
         case HitKind::CmdRename: return tab.selected.size() == 1;
-        case HitKind::CmdPaste: return tab.view.source && IsClipboardFormatAvailable(CF_HDROP);
+        case HitKind::CmdPaste: return tab.view.loaded() && IsClipboardFormatAvailable(CF_HDROP);
         case HitKind::CmdNew: case HitKind::CmdExplore:
-            return tab.view.source != nullptr;
+            return tab.view.loaded();
         case HitKind::PaneBack: return !tab.back.empty();
         case HitKind::PaneFwd: return !tab.forward.empty();
         case HitKind::PaneUp: return !ParentPath(tab.path).empty();
@@ -1731,7 +1805,8 @@ public:
                 int first = std::max(0, (int)(tab.scrollY / rh));
                 int last = std::min((int)tab.view.size(), (int)std::ceil((tab.scrollY + p.listRect.h) / rh) + 1);
                 for (int i = first; i < last; ++i) {
-                    const auto& e = tab.view[i];
+                    Entry scratch;
+                    const auto& e = tab.view.RenderEntry(i, scratch);
                     float ry = p.listRect.y + 4.0f + i * rh - tab.scrollY;
                     RectF rowR{p.listRect.x + pad - 2, ry + 1, p.listRect.w - pad * 2 + 4, rh - 2};
                     if (rowR.y >= p.listRect.bottom() || rowR.bottom() <= p.listRect.y) continue;
@@ -1776,7 +1851,8 @@ public:
                     for (int cIdx = 0; cIdx < cols; ++cIdx) {
                         int i = rIdx * cols + cIdx;
                         if (i >= (int)tab.view.size()) break;
-                        const auto& e = tab.view[i];
+                        Entry scratch;
+                        const auto& e = tab.view.RenderEntry(i, scratch);
                         RectF cell = { p.listRect.x + 6.0f + cIdx * tileW + 4.0f,
                                        p.listRect.y + 6.0f + rIdx * tileH - tab.scrollY + 4.0f,
                                        tileW - 8.0f, tileH - 8.0f };
@@ -2393,11 +2469,17 @@ public:
 
     void ShowContextMenu(int paneIdx, bool keyboard = false) {
         HMENU m = CreatePopupMenu();
-        const Entry* e = PrimarySelection(paneIdx);
+        const auto e = PrimarySelection(paneIdx);
         const auto revision = panes[paneIdx].revision;
         AppendMenuW(m, MF_STRING | (e ? 0 : MF_GRAYED), 1, L"打开");
         AppendMenuW(m, MF_STRING | (e && e->folder ? 0 : MF_GRAYED), 2, L"在新标签页打开");
         AppendMenuW(m, MF_STRING, 3, L"预览");
+        if (CanExtract(e)) {
+            AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+            const UINT state = MF_STRING | (extraction.Busy() ? MF_GRAYED : 0);
+            AppendMenuW(m, state, 12, L"解压到同名文件夹");
+            AppendMenuW(m, state, 13, L"解压到…");
+        }
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
         bool hasSel = !panes[paneIdx].tab().selected.empty();
         AppendMenuW(m, MF_STRING | (hasSel ? 0 : MF_GRAYED), 4, L"剪切");
@@ -2420,7 +2502,12 @@ public:
             pt = {bounds.left + 16, std::min(bounds.top + 24, bounds.bottom)};
             ClientToScreen(hwnd, &pt);
         } else GetCursorPos(&pt);
+        // The menu runs a nested message loop. Keep its selection stable while
+        // new search snapshots accumulate in the engine's single result slot.
+        menuPane = paneIdx;
         int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, nullptr);
+        menuPane = -1;
+        PostMessageW(hwnd, WM_APP_DIRECTORY_READY, paneIdx, 0);
         DestroyMenu(m);
         if (revision != panes[paneIdx].revision) return;
         switch (cmd) {
@@ -2440,6 +2527,8 @@ public:
         case 9: ActionRename(paneIdx); break;
         case 10: ActionDelete(paneIdx); break;
         case 11: OpenWithShell(hwnd, panes[paneIdx].tab().path); break;
+        case 12: ActionExtract(paneIdx, false); break;
+        case 13: ActionExtract(paneIdx, true); break;
         }
     }
 
@@ -3022,7 +3111,9 @@ public:
             }
             return 0;
         case WM_TIMER:
-            if (wp == GIF_TIMER) {
+            if (wp == ZIP_TIMER) {
+                CheckExtraction();
+            } else if (wp == GIF_TIMER) {
                 KillTimer(h, GIF_TIMER);
                 if (showPreview && !minimized && !previewLoading && hasPreviewEntry && previewEntry.ext == L".gif")
                     thumbs.SetPreview(previewSeq, previewPath, previewEntry.ext);
@@ -3063,6 +3154,8 @@ public:
             return 0;
 
         case WM_DESTROY:
+            KillTimer(h, ZIP_TIMER);
+            extraction.Stop();
             RemoveClipboardFormatListener(h);
             if (automation) {
                 automation->Publish(nullptr);
